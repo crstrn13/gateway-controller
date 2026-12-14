@@ -10,7 +10,6 @@ import (
 	"net/netip"
 	"os"
 	"strconv"
-	"strings"
 	"text/template"
 	"time"
 
@@ -25,7 +24,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
@@ -33,7 +31,6 @@ import (
 var (
 	clusterName = envconf.RandomName("llmd-e2e", 28)
 	vindCluster = vind.NewCluster(clusterName)
-	workerNames = []string{"worker-a", "worker-b"}
 )
 
 const (
@@ -42,8 +39,6 @@ const (
 	managerName      = "gateway-controller-controller-manager"
 	managerImage     = "gateway-controller:dev"
 	managerTimeout   = 2 * time.Minute
-	inferencePoolCRD = "https://raw.githubusercontent.com/kubernetes-sigs/" +
-		"gateway-api-inference-extension/v1.0.1/config/crd/bases/inference.networking.k8s.io_inferencepools.yaml"
 )
 
 type gatewayURLKey struct{}
@@ -59,9 +54,6 @@ var prefixPicker string
 
 //go:embed fixtures/request_log.py
 var workerLogger string
-
-//go:embed fixtures/epp.yaml
-var pickerManifest string
 
 func renderFixture(name string, values map[string]string) ([]byte, error) {
 	var rendered bytes.Buffer
@@ -107,50 +99,12 @@ func installRoutingFixture(ctx context.Context, cfg *envconf.Config) (context.Co
 		image = "praxis-ai:llmd-e2e"
 	}
 	r := cfg.Client().Resources(fixtureNamespace)
-	apply := decoder.ApplyHandler(r, func(options *metav1.PatchOptions) {
-		options.FieldManager = "llmd-e2e"
-	})
-	if err := decoder.DecodeURL(ctx, inferencePoolCRD, apply); err != nil {
-		return ctx, fmt.Errorf("apply InferencePool CRD: %w", err)
-	}
+	apply := decoder.ApplyHandler(r, func(options *metav1.PatchOptions) { options.FieldManager = "llmd-e2e" })
 	ready := conditions.New(r)
-	crd := &apiextensionsv1.CustomResourceDefinition{
-		ObjectMeta: metav1.ObjectMeta{Name: "inferencepools.inference.networking.k8s.io"},
-	}
-	if err := wait.For(ready.ResourceMatch(crd, func(k8s.Object) bool {
-		for _, condition := range crd.Status.Conditions {
-			if condition.Type == apiextensionsv1.Established && condition.Status == apiextensionsv1.ConditionTrue {
-				return true
-			}
-		}
-		return false
-	}), wait.WithContext(ctx), wait.WithTimeout(time.Minute), wait.WithInterval(time.Second), wait.WithImmediate()); err != nil {
-		return ctx, fmt.Errorf("wait for InferencePool CRD to be established: %w", err)
-	}
-
-	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "worker-ingress", Namespace: fixtureNamespace}, Data: map[string]string{"request_log.py": workerLogger}}
-	if err := r.Create(ctx, cm); err != nil {
+	if err := installModel(ctx, r, apply); err != nil {
 		return ctx, err
 	}
-	for _, worker := range workerNames {
-		manifest, err := renderFixture("vllm.yaml.tmpl", map[string]string{"Worker": worker})
-		if err != nil {
-			return ctx, err
-		}
-		if err := decoder.DecodeEach(ctx, bytes.NewReader(manifest), apply); err != nil {
-			return ctx, fmt.Errorf("apply %s worker manifests: %w", worker, err)
-		}
-	}
-	if err := decoder.DecodeEach(ctx, strings.NewReader(pickerManifest), apply, decoder.MutateOption(func(obj k8s.Object) error {
-		if dep, ok := obj.(*appsv1.Deployment); ok && dep.Name == "llmd-epp" {
-			picker := &dep.Spec.Template.Spec.Containers[0]
-			picker.Args = append(picker.Args, "--config-text="+prefixPicker)
-		}
-		return nil
-	})); err != nil {
-		return ctx, fmt.Errorf("apply EPP manifests: %w", err)
-	}
-	proxyYAML, err := renderFixture("proxy.yaml.tmpl", map[string]string{"Image": image})
+	proxyYAML, err := renderFixture("proxy.yaml.tmpl", map[string]string{"Image": image, "PickerURL": "http://" + pickerService + ".llmd-e2e.svc.cluster.local:9002"})
 	if err != nil {
 		return ctx, err
 	}
@@ -158,7 +112,7 @@ func installRoutingFixture(ctx context.Context, cfg *envconf.Config) (context.Co
 		return ctx, fmt.Errorf("apply Proxy manifest: %w", err)
 	}
 
-	for _, name := range append([]string{"llmd-epp", "llmd-proxy"}, workerNames...) {
+	for _, name := range []string{pickerDeployment, "llmd-proxy", workerDeployment} {
 		if err := wait.For(ready.DeploymentAvailable(name, fixtureNamespace),
 			wait.WithContext(ctx), wait.WithTimeout(12*time.Minute), wait.WithInterval(time.Second), wait.WithImmediate()); err != nil {
 			return ctx, fmt.Errorf("wait for %s Deployment to be available: %w", name, err)

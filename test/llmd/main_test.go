@@ -23,6 +23,7 @@ func TestMain(m *testing.M) {
 		envfuncs.CreateNamespace(managerNamespace),
 		installManager,
 		envfuncs.CreateNamespace(fixtureNamespace),
+		installKServe,
 		installRoutingFixture,
 		waitForGatewayLoadBalancer,
 	)

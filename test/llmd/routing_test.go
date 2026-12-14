@@ -16,7 +16,6 @@ import (
 	"time"
 
 	. "github.com/onsi/gomega"
-	"github.com/praxis-proxy/e2e-framework/klient/k8s"
 	"github.com/praxis-proxy/e2e-framework/klient/k8s/resources"
 	"github.com/praxis-proxy/e2e-framework/klient/wait"
 	"github.com/praxis-proxy/e2e-framework/klient/wait/conditions"
@@ -25,9 +24,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
-	"k8s.io/client-go/util/retry"
 )
 
 const routingTimeout = 8 * time.Minute
@@ -64,7 +61,7 @@ func TestLLMDRouting(t *testing.T) {
 
 		t.Log("waiting for EPP to discover both vLLM workers")
 		var pods corev1.PodList
-		g.Expect(r.List(ctx, &pods, resources.WithLabelSelector("app=llmd-worker"))).To(Succeed())
+		g.Expect(r.List(ctx, &pods, resources.WithLabelSelector(workerSelector))).To(Succeed())
 		g.Expect(pods.Items).To(HaveLen(2))
 
 		workers := map[string]string{}
@@ -100,7 +97,7 @@ func TestLLMDRouting(t *testing.T) {
 
 			var worker string
 			g.Eventually(func(g Gomega) {
-				logs, err := deploymentLogs(ctx, r, core, fixtureNamespace, "llmd-epp", &corev1.PodLogOptions{})
+				logs, err := deploymentLogs(ctx, r, core, fixtureNamespace, pickerDeployment, &corev1.PodLogOptions{})
 				g.Expect(err).NotTo(HaveOccurred())
 				target := selectedEndpoint(string(logs), id)
 				g.Expect(workers).To(HaveKey(target))
@@ -164,12 +161,12 @@ func TestLLMDRouting(t *testing.T) {
 				}).WithContext(ctx).WithTimeout(30 * time.Second).WithPolling(time.Second).Should(Equal(http.StatusOK))
 
 				g.Eventually(func(g Gomega) {
-					logs, err := deploymentLogs(ctx, r, core, fixtureNamespace, "llmd-epp", &corev1.PodLogOptions{})
+					logs, err := deploymentLogs(ctx, r, core, fixtureNamespace, pickerDeployment, &corev1.PodLogOptions{})
 					g.Expect(err).NotTo(HaveOccurred())
 					g.Expect(pickerIncomingModel(string(logs), requestID)).To(Equal(testModel))
 
 					var pods corev1.PodList
-					g.Expect(r.List(ctx, &pods, resources.WithLabelSelector("app=llmd-worker"))).To(Succeed())
+					g.Expect(r.List(ctx, &pods, resources.WithLabelSelector(workerSelector))).To(Succeed())
 					workers := make(map[string]string, len(pods.Items))
 					for _, pod := range pods.Items {
 						workers[net.JoinHostPort(pod.Status.PodIP, "8000")] = pod.Name
@@ -198,26 +195,24 @@ func TestLLMDRouting(t *testing.T) {
 		g.Eventually(func(g Gomega) {
 			endpoints, err := pickerEndpoints(ctx, core)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(endpoints).To(HaveLen(len(workerNames)))
+			g.Expect(endpoints).To(HaveLen(workerCount))
 		}).WithContext(ctx).WithTimeout(2 * time.Minute).WithPolling(time.Second).Should(Succeed())
 
 		t.Log("scaling EPP to zero without removing the workers")
-		restore := stopDeployments(t, ctx, r, "llmd-epp")
-		waitForNoPods(t, ctx, r, "app=llmd-epp")
+		restore := stopPicker(t, ctx, r)
+		waitForNoPods(t, ctx, r, pickerSelector)
 
-		for _, name := range workerNames {
-			g.Expect(wait.For(ready.DeploymentAvailable(name, fixtureNamespace),
-				wait.WithContext(ctx), wait.WithTimeout(time.Minute), wait.WithInterval(time.Second), wait.WithImmediate())).
-				To(Succeed(), "%s should remain available", name)
-		}
+		g.Expect(wait.For(ready.DeploymentAvailable(workerDeployment, fixtureNamespace),
+			wait.WithContext(ctx), wait.WithTimeout(time.Minute), wait.WithInterval(time.Second), wait.WithImmediate())).
+			To(Succeed(), "%s should remain available", workerDeployment)
 
 		requestID := envconf.RandomName("epp-down", 32)
 		status, body := requestCompletion(t, ctx, client, requestID)
 		g.Expect(status).To(Equal(http.StatusServiceUnavailable), "response: %s", body)
 
 		var pods corev1.PodList
-		g.Expect(r.List(ctx, &pods, resources.WithLabelSelector("app=llmd-worker"))).To(Succeed())
-		g.Expect(pods.Items).To(HaveLen(len(workerNames)))
+		g.Expect(r.List(ctx, &pods, resources.WithLabelSelector(workerSelector))).To(Succeed())
+		g.Expect(pods.Items).To(HaveLen(workerCount))
 		for _, pod := range pods.Items {
 			ingress, err := core.Pods(fixtureNamespace).GetLogs(pod.Name, &corev1.PodLogOptions{}).DoRaw(ctx)
 			g.Expect(err).NotTo(HaveOccurred())
@@ -236,7 +231,7 @@ func TestLLMDRouting(t *testing.T) {
 		ctx, cancel := context.WithTimeout(featureCtx, routingTimeout)
 		defer cancel()
 
-		g.Expect(wait.For(ready.DeploymentAvailable("llmd-epp", fixtureNamespace),
+		g.Expect(wait.For(ready.DeploymentAvailable(pickerDeployment, fixtureNamespace),
 			wait.WithContext(ctx), wait.WithTimeout(time.Minute), wait.WithInterval(time.Second), wait.WithImmediate())).
 			To(Succeed(), "baseline EPP must be available")
 
@@ -246,7 +241,7 @@ func TestLLMDRouting(t *testing.T) {
 		g.Eventually(func(g Gomega) {
 			endpoints, err := pickerEndpoints(ctx, core)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(endpoints).To(HaveLen(len(workerNames)))
+			g.Expect(endpoints).To(HaveLen(workerCount))
 		}).WithContext(ctx).WithTimeout(time.Minute).WithPolling(time.Second).Should(Succeed())
 
 		t.Log("sending one normal inference request through the Praxis LoadBalancer")
@@ -255,7 +250,7 @@ func TestLLMDRouting(t *testing.T) {
 		g.Expect(status).To(Equal(429), "response: %s", body)
 
 		g.Eventually(func(g Gomega) {
-			logs, err := deploymentLogs(ctx, r, core, fixtureNamespace, "llmd-epp", &corev1.PodLogOptions{})
+			logs, err := deploymentLogs(ctx, r, core, fixtureNamespace, pickerDeployment, &corev1.PodLogOptions{})
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(queueCapacityRejection(logs, requestID)).To(BeTrue(), "EPP must log queue rejection for %s", requestID)
 		}).WithContext(ctx).WithTimeout(15 * time.Second).WithPolling(time.Second).Should(Succeed())
@@ -282,15 +277,15 @@ flowControl:
 `
 		configurePicker(t, ctx, r, config)
 		g.Eventually(func() ([]string, error) { return pickerEndpoints(ctx, core) }).
-			WithContext(ctx).WithTimeout(time.Minute).WithPolling(time.Second).Should(HaveLen(len(workerNames)))
+			WithContext(ctx).WithTimeout(time.Minute).WithPolling(time.Second).Should(HaveLen(workerCount))
 
 		t.Log("keeping both vLLM workers busy so a third request expires in EPP's queue")
 		type completion struct {
 			status int
 			err    error
 		}
-		holders := make(chan completion, len(workerNames))
-		for i := range workerNames {
+		holders := make(chan completion, workerCount)
+		for i := range workerCount {
 			req := newChatRequest(t, ctx, envconf.RandomName("holder", 32),
 				fmt.Sprintf("Count upwards from %d.", i*100), 32, true)
 			go func() {
@@ -306,7 +301,7 @@ flowControl:
 
 			g.Eventually(func(g Gomega) {
 				g.Expect(holders).NotTo(Receive(), "a holder finished before saturating the pool")
-				metrics, err := core.Services(fixtureNamespace).ProxyGet("", "llmd-epp", "metrics", "metrics", nil).DoRaw(ctx)
+				metrics, err := core.Services(fixtureNamespace).ProxyGet("", pickerService, "metrics", "metrics", nil).DoRaw(ctx)
 				g.Expect(err).NotTo(HaveOccurred())
 				var running float64
 				for line := range strings.SplitSeq(string(metrics), "\n") {
@@ -334,7 +329,7 @@ flowControl:
 		g.Expect(resp.Header.Get("X-Llm-D-Request-Dropped-Reason")).To(Equal("rejected-ttl-expired"))
 		t.Logf("EPP expired queued request %s: HTTP %d", requestID, resp.StatusCode)
 
-		for range workerNames {
+		for range workerCount {
 			var result completion
 			g.Eventually(holders).WithContext(ctx).WithTimeout(time.Minute).Should(Receive(&result))
 			g.Expect(result.err).NotTo(HaveOccurred())
@@ -349,14 +344,14 @@ flowControl:
 		defer cancel()
 
 		var pods corev1.PodList
-		g.Expect(r.List(ctx, &pods, resources.WithLabelSelector("app=llmd-worker"))).To(Succeed())
-		g.Expect(pods.Items).To(HaveLen(len(workerNames)))
+		g.Expect(r.List(ctx, &pods, resources.WithLabelSelector(workerSelector))).To(Succeed())
+		g.Expect(pods.Items).To(HaveLen(workerCount))
 
 		t.Log("failing both readiness probes without stopping vLLM")
 		setReadiness := func(ctx context.Context, command []string) {
 			for _, pod := range pods.Items {
 				var stdout, stderr bytes.Buffer
-				g.Expect(r.ExecInPod(ctx, fixtureNamespace, pod.Name, "worker", command, &stdout, &stderr)).
+				g.Expect(r.ExecInPod(ctx, fixtureNamespace, pod.Name, "main", command, &stdout, &stderr)).
 					To(Succeed(), "%s: %s", pod.Name, stderr.String())
 			}
 		}
@@ -401,7 +396,7 @@ flowControl:
 		defer cancel()
 
 		t.Log("scaling the workers to zero while keeping EPP available")
-		restore := stopDeployments(t, ctx, r, workerNames...)
+		restore := scaleModel(t, ctx, r, "replicas")
 		probeCtx, cancelProbe := context.WithTimeout(ctx, 15*time.Second)
 		defer cancelProbe()
 		probeID := envconf.RandomName("scaling-down", 32)
@@ -410,7 +405,7 @@ flowControl:
 			t.Logf("scale-down probe %s: HTTP %d", probeID, probe.StatusCode)
 			probe.Body.Close()
 		}
-		waitForNoPods(t, ctx, r, "app=llmd-worker")
+		waitForNoPods(t, ctx, r, workerSelector)
 
 		g.Eventually(func(g Gomega) {
 			endpoints, err := pickerEndpoints(ctx, core)
@@ -494,7 +489,7 @@ func newChatRequest(t *testing.T, ctx context.Context, requestID, prompt string,
 }
 
 func pickerEndpoints(ctx context.Context, core typedcorev1.CoreV1Interface) ([]string, error) {
-	output, err := core.Services(fixtureNamespace).ProxyGet("", "llmd-epp", "metrics", "v1/endpoints", nil).DoRaw(ctx)
+	output, err := core.Services(fixtureNamespace).ProxyGet("", pickerService, "metrics", "v1/endpoints", nil).DoRaw(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -521,7 +516,7 @@ func checkRecovered(t *testing.T, ctx context.Context, client *http.Client, core
 	g.Eventually(func(g Gomega) {
 		endpoints, err := pickerEndpoints(ctx, core)
 		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(endpoints).To(HaveLen(len(workerNames)))
+		g.Expect(endpoints).To(HaveLen(workerCount))
 	}).WithContext(ctx).WithTimeout(12 * time.Minute).WithPolling(time.Second).Should(Succeed())
 
 	g.Eventually(func() int {
@@ -532,36 +527,6 @@ func checkRecovered(t *testing.T, ctx context.Context, client *http.Client, core
 		return status
 	}).WithContext(ctx).WithTimeout(30 * time.Second).WithPolling(time.Second).Should(Equal(http.StatusOK))
 	t.Log("gateway recovered: HTTP 200")
-}
-
-func stopDeployments(t *testing.T, ctx context.Context, r *resources.Resources, names ...string) func(context.Context) {
-	t.Helper()
-	g := NewWithT(t)
-
-	scale := func(ctx context.Context, name string, replicas int) {
-		deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: fixtureNamespace}}
-		g.Expect(r.PatchSubresource(ctx, deployment, "scale", k8s.Patch{
-			PatchType: types.MergePatchType,
-			Data:      fmt.Appendf(nil, `{"spec":{"replicas":%d}}`, replicas),
-		})).To(Succeed(), "scale %s to %d replicas", name, replicas)
-	}
-	stopped := make([]string, 0, len(names))
-	restore := func(ctx context.Context) {
-		for _, name := range stopped {
-			scale(ctx, name, 1)
-		}
-		stopped = nil
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
-		restore(ctx)
-	})
-	for _, name := range names {
-		stopped = append(stopped, name)
-		scale(ctx, name, 0)
-	}
-	return restore
 }
 
 func waitForNoPods(t *testing.T, ctx context.Context, r *resources.Resources, selector string) {
@@ -575,66 +540,6 @@ func waitForNoPods(t *testing.T, ctx context.Context, r *resources.Resources, se
 		return len(pods.Items) == 0, err
 	}, wait.WithContext(ctx), wait.WithTimeout(time.Minute), wait.WithInterval(time.Second), wait.WithImmediate())).
 		To(Succeed(), "remove all pods matching %s", selector)
-}
-
-func configurePicker(t *testing.T, ctx context.Context, r *resources.Resources, config string) {
-	t.Helper()
-	g := NewWithT(t)
-
-	var deployment appsv1.Deployment
-	g.Expect(r.Get(ctx, "llmd-epp", fixtureNamespace, &deployment)).To(Succeed())
-	originalArgs := deployment.Spec.Template.Spec.Containers[0].Args
-
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
-		updatePickerArgs(t, ctx, r, originalArgs)
-	})
-	updatePickerArgs(t, ctx, r, append(slices.DeleteFunc(slices.Clone(originalArgs), func(arg string) bool { return strings.HasPrefix(arg, "--config-text=") }), "--config-text="+config))
-}
-
-func updatePickerArgs(t *testing.T, ctx context.Context, r *resources.Resources, args []string) {
-	t.Helper()
-	g := NewWithT(t)
-
-	var deployment appsv1.Deployment
-	var unchanged bool
-	g.Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		if err := r.Get(ctx, "llmd-epp", fixtureNamespace, &deployment); err != nil {
-			return err
-		}
-		container := &deployment.Spec.Template.Spec.Containers[0]
-		unchanged = slices.Equal(container.Args, args)
-		if unchanged {
-			return nil
-		}
-		container.Args = args
-		return r.Update(ctx, &deployment)
-	})).To(Succeed(), "update EPP arguments")
-
-	if unchanged {
-		return
-	}
-
-	ready := conditions.New(r)
-	g.Expect(wait.For(ready.ResourceMatch(&deployment, func(k8s.Object) bool {
-		return deployment.Status.ObservedGeneration == deployment.Generation &&
-			deployment.Status.UpdatedReplicas == 1 && deployment.Status.Replicas == 1 &&
-			deployment.Status.AvailableReplicas == 1
-	}), wait.WithContext(ctx), wait.WithTimeout(2*time.Minute), wait.WithInterval(time.Second), wait.WithImmediate())).
-		To(Succeed(), "roll out EPP with updated arguments")
-
-	// Deployment status does not count terminating pods, but Praxis can
-	// still reuse a gRPC connection to one until it exits.
-	g.Expect(wait.For(func(ctx context.Context) (bool, error) {
-		var pods corev1.PodList
-		if err := r.List(ctx, &pods, resources.WithLabelSelector("app=llmd-epp")); err != nil {
-			return false, err
-		}
-		return len(pods.Items) == 1 && pods.Items[0].DeletionTimestamp == nil &&
-			slices.Equal(pods.Items[0].Spec.Containers[0].Args, args), nil
-	}, wait.WithContext(ctx), wait.WithTimeout(time.Minute), wait.WithInterval(time.Second), wait.WithImmediate())).
-		To(Succeed(), "wait for the updated pod to be the only EPP pod")
 }
 
 // Use client-go for the log subresource; klient handles resource CRUD and waits.
@@ -677,11 +582,21 @@ func printFixtureDiagnostics(t *testing.T, ctx context.Context, r *resources.Res
 	}
 
 	options := &corev1.PodLogOptions{TailLines: new(int64(35))}
-	for _, deployment := range []string{"llmd-epp", "llmd-proxy", "worker-a", "worker-b"} {
+	for _, deployment := range []string{pickerDeployment, "llmd-proxy"} {
 		output, err := deploymentLogs(ctx, r, core, fixtureNamespace, deployment, options)
 		t.Logf("%s logs: %s (%v)\n", deployment, output, err)
 	}
-	output, err := deploymentLogs(ctx, r, core, managerNamespace, managerName, options)
+	var workers corev1.PodList
+	if err := r.List(ctx, &workers, resources.WithLabelSelector(workerSelector)); err != nil {
+		t.Logf("list workers for diagnostics: %v", err)
+	}
+	for _, worker := range workers.Items {
+		output, err := core.Pods(fixtureNamespace).GetLogs(worker.Name, options).DoRaw(ctx)
+		t.Logf("%s logs: %s (%v)", worker.Name, output, err)
+	}
+	output, err := deploymentLogs(ctx, r, core, "kserve", "llmisvc-controller-manager", options)
+	t.Logf("KServe logs: %s (%v)", output, err)
+	output, err = deploymentLogs(ctx, r, core, managerNamespace, managerName, options)
 	t.Logf("gateway-controller logs: %s (%v)\n", output, err)
 }
 

@@ -1,7 +1,13 @@
-# llm-d Vind E2E proof of concept
+# KServe and llm-d E2E on Vind
 
 This standalone Go test module exercises llm-d endpoint picking through a real
-Praxis deployment. The existing gateway E2E suite and CI do not run it.
+Praxis deployment. KServe v0.20.0 reconciles one `LLMInferenceService` into
+two CPU vLLM replicas, an endpoint picker (EPP), and an `InferencePool`. Setup
+checks their controller owner references before testing traffic. Praxis calls
+EPP directly and sends inference requests to its selected worker; no second
+gateway or Gateway API route is used.
+
+The existing gateway E2E suite and CI do not run it.
 Praxis e2e-framework owns Vind setup and teardown, fixture setup, and the
 named assessments. Gomega assertions use the current `testing.T`; there is
 no Ginkgo runner or `kubectl` invocation.
@@ -9,8 +15,9 @@ no Ginkgo runner or `kubectl` invocation.
 ## Run locally
 
 Use a Linux host running Docker locally with the containerd image store and
-the `br_netfilter` kernel module loaded. You also need Go, vcluster CLI 0.38.0,
-and two local images. From the repository root:
+the `br_netfilter` kernel module loaded. You also need Go, Helm, vcluster CLI 0.38.0,
+and two local images. KServe and its prerequisites are installed into the
+disposable test cluster. From the repository root:
 
 ```sh
 make docker-build IMG=gateway-controller:dev
@@ -41,8 +48,7 @@ go test -count=1 -v -timeout=40m .
 ```
 
 Every run deploys real vLLM workers and runs the prefix-cache assessment.
-It uses the same controller, Proxy, Vind LoadBalancer, and EPP image. The
-worker spec, request-ID logger, and picker profile are adapted from
+The worker spec, request-ID logger, and picker profile are adapted from
 [Praxis AI's real-EPP fixture](https://github.com/praxis-proxy/ai/tree/e915e99d9ab315f83635f103afe115e2f504229b/tests/environment/real_epp).
 Allow for two CPU workers requesting 5 GiB RAM each, an AVX2-capable x86 host,
 and downloads of the CPU image and pinned Qwen3-0.6B model.
@@ -54,15 +60,19 @@ no hits; repeated prefixes must reach the warmed worker and reuse tokens.
 
 ## Additional assessments on the same real workers
 
-- **Empty pool:** Probe during scale-down, require HTTP 503 once EPP sees no
+- **Empty pool:** Scale down through `LLMInferenceService` and probe during
+  the rollout. Require HTTP 503 once EPP sees no
   workers, then verify requests succeed after restoring the workers. The
   transition probe fails if the gateway does not respond within 15 seconds.
-  The pinned Praxis image reproduced this timeout on Vind even though the
+  The pinned Praxis image reproduced this timeout with both the original
+  direct fixtures and the KServe-backed setup on Vind. In both runs, the
   settled empty-pool and recovery checks passed.
 - **Workers NotReady:** Fail both readiness probes without replacing the worker
   pods. Require HTTP 503 once EPP removes them, then verify recovery.
 - **EPP unavailable:** With healthy workers but no EPP pods, Praxis returns
-  HTTP 503 without forwarding the request. Verify recovery after restarting EPP.
+  HTTP 503 without forwarding the request. KServe preserves changes made
+  through the scale subresource because scheduler replicas are
+  left unspecified. Verify recovery after restoring the replicas.
 - **Flow control:** With a test-only EPP queue budget smaller than one request,
   Praxis returns HTTP 429 and EPP logs a capacity rejection for that request.
 - **Queue expiry:** Keep both workers busy and require HTTP 429 with EPP's

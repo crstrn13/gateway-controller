@@ -26,7 +26,7 @@ spec:
           inlineFilter:
             type: ext_proc
             config:
-              target: http://llmd-epp.llmd-e2e.svc.cluster.local:9002
+              target: {{ .PickerURL }}
               defer_request_processing: true
               endpoint_picker_protocol: true
               message_timeout_ms: 5000
