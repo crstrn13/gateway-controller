@@ -582,7 +582,7 @@ func printFixtureDiagnostics(t *testing.T, ctx context.Context, r *resources.Res
 	}
 
 	options := &corev1.PodLogOptions{TailLines: new(int64(35))}
-	for _, deployment := range []string{pickerDeployment, "llmd-proxy"} {
+	for _, deployment := range []string{pickerDeployment, stableProxyName} {
 		output, err := deploymentLogs(ctx, r, core, fixtureNamespace, deployment, options)
 		t.Logf("%s logs: %s (%v)\n", deployment, output, err)
 	}

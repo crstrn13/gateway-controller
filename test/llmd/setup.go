@@ -35,6 +35,7 @@ var (
 
 const (
 	fixtureNamespace = "llmd-e2e"
+	stableProxyName  = "llmd-stable-proxy"
 	managerNamespace = "gateway-controller-system"
 	managerName      = "gateway-controller-controller-manager"
 	managerImage     = "gateway-controller:dev"
@@ -94,40 +95,25 @@ func installManager(ctx context.Context, cfg *envconf.Config) (context.Context, 
 }
 
 func installRoutingFixture(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
-	image := os.Getenv("LLMD_PRAXIS_IMAGE")
-	if image == "" {
-		image = "praxis-ai:llmd-e2e"
-	}
 	r := cfg.Client().Resources(fixtureNamespace)
 	apply := decoder.ApplyHandler(r, func(options *metav1.PatchOptions) { options.FieldManager = "llmd-e2e" })
 	ready := conditions.New(r)
 	if err := installModel(ctx, r, apply); err != nil {
 		return ctx, err
 	}
-	proxyYAML, err := renderFixture("proxy.yaml.tmpl", map[string]string{"Image": image, "PickerURL": "http://" + pickerService + ".llmd-e2e.svc.cluster.local:9002"})
-	if err != nil {
+	if err := installPickerProxy(ctx, apply, stableProxyName, modelService, "LoadBalancer"); err != nil {
 		return ctx, err
 	}
-	if err := decoder.DecodeEach(ctx, bytes.NewReader(proxyYAML), apply); err != nil {
-		return ctx, fmt.Errorf("apply Proxy manifest: %w", err)
-	}
 
-	for _, name := range []string{pickerDeployment, "llmd-proxy", workerDeployment} {
+	for _, name := range []string{pickerDeployment, stableProxyName, workerDeployment} {
 		if err := wait.For(ready.DeploymentAvailable(name, fixtureNamespace),
 			wait.WithContext(ctx), wait.WithTimeout(12*time.Minute), wait.WithInterval(time.Second), wait.WithImmediate()); err != nil {
 			return ctx, fmt.Errorf("wait for %s Deployment to be available: %w", name, err)
 		}
 	}
 
-	proxy := &unstructured.Unstructured{}
-	proxy.SetAPIVersion("praxis.io/v1alpha1")
-	proxy.SetKind("Proxy")
-	proxy.SetName("llmd-proxy")
-	proxy.SetNamespace(fixtureNamespace)
-	if err := wait.For(ready.ResourceMatch(proxy, func(k8s.Object) bool {
-		return hasTrueCondition(proxy, "Ready", "DeploymentReady")
-	}), wait.WithContext(ctx), wait.WithTimeout(time.Minute), wait.WithInterval(time.Second), wait.WithImmediate()); err != nil {
-		return ctx, fmt.Errorf("wait for Proxy Ready with reason DeploymentReady: %w", err)
+	if err := waitForProxyReady(ctx, ready, stableProxyName); err != nil {
+		return ctx, err
 	}
 	return ctx, wait.For(ready.ResourceListMatchN(&discoveryv1.EndpointSliceList{}, 1, func(obj k8s.Object) bool {
 		for _, endpoint := range obj.(*discoveryv1.EndpointSlice).Endpoints {
@@ -136,13 +122,56 @@ func installRoutingFixture(ctx context.Context, cfg *envconf.Config) (context.Co
 			}
 		}
 		return false
-	}, resources.WithLabelSelector(discoveryv1.LabelServiceName+"=llmd-proxy")),
+	}, resources.WithLabelSelector(discoveryv1.LabelServiceName+"="+stableProxyName)),
 		wait.WithContext(ctx), wait.WithTimeout(time.Minute), wait.WithInterval(time.Second), wait.WithImmediate())
 }
 
+func waitForProxyReady(ctx context.Context, ready *conditions.Condition, name string) error {
+	proxy := &unstructured.Unstructured{}
+	proxy.SetAPIVersion("praxis.io/v1alpha1")
+	proxy.SetKind("Proxy")
+	proxy.SetName(name)
+	proxy.SetNamespace(fixtureNamespace)
+	if err := wait.For(ready.ResourceMatch(proxy, func(k8s.Object) bool {
+		return hasTrueCondition(proxy, "Ready", "DeploymentReady")
+	}), wait.WithContext(ctx), wait.WithTimeout(time.Minute), wait.WithInterval(time.Second), wait.WithImmediate()); err != nil {
+		return fmt.Errorf("wait for Proxy %s Ready with reason DeploymentReady: %w", name, err)
+	}
+	return nil
+}
+
+func praxisImage() string {
+	if image := os.Getenv("LLMD_PRAXIS_IMAGE"); image != "" {
+		return image
+	}
+	return "praxis-ai:llmd-e2e"
+}
+
+func installPickerProxy(ctx context.Context, apply decoder.HandlerFunc, name, model, serviceType string) error {
+	proxyYAML, err := renderFixture("proxy.yaml.tmpl", map[string]string{
+		"Image": praxisImage(), "Name": name, "ServiceType": serviceType,
+		"PickerURL": fmt.Sprintf("http://%s-epp.%s.svc.cluster.local:9002", model, fixtureNamespace),
+	})
+	if err != nil {
+		return err
+	}
+	if err := decoder.DecodeEach(ctx, bytes.NewReader(proxyYAML), apply); err != nil {
+		return fmt.Errorf("apply %s Proxy: %w", name, err)
+	}
+	return nil
+}
+
 func waitForGatewayLoadBalancer(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
+	url, err := waitForPraxisListener(ctx, cfg, stableProxyName, "inference")
+	if err != nil {
+		return ctx, err
+	}
+	return context.WithValue(ctx, gatewayURLKey{}, url), nil
+}
+
+func waitForPraxisListener(ctx context.Context, cfg *envconf.Config, name, listener string) (string, error) {
 	r := cfg.Client().Resources()
-	service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "llmd-proxy", Namespace: fixtureNamespace}}
+	service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: fixtureNamespace}}
 	var address string
 	err := wait.For(conditions.New(r).ResourceMatch(service, func(k8s.Object) bool {
 		if service.Spec.Type != corev1.ServiceTypeLoadBalancer {
@@ -154,7 +183,7 @@ func waitForGatewayLoadBalancer(ctx context.Context, cfg *envconf.Config) (conte
 				continue
 			}
 			for _, port := range service.Spec.Ports {
-				if port.Name == "inference" {
+				if port.Name == listener {
 					address = net.JoinHostPort(ip.String(), strconv.Itoa(int(port.Port)))
 					return true
 				}
@@ -163,7 +192,7 @@ func waitForGatewayLoadBalancer(ctx context.Context, cfg *envconf.Config) (conte
 		return false
 	}), wait.WithContext(ctx), wait.WithTimeout(time.Minute), wait.WithInterval(time.Second), wait.WithImmediate())
 	if err != nil {
-		return ctx, fmt.Errorf("wait for Praxis LoadBalancer address: %w", err)
+		return "", fmt.Errorf("wait for Praxis LoadBalancer %s/%s: %w", name, listener, err)
 	}
 	// Vind's HAProxy can accept TCP before its NodePort backend becomes healthy.
 	url := "http://" + address
@@ -187,9 +216,9 @@ func waitForGatewayLoadBalancer(ctx context.Context, cfg *envconf.Config) (conte
 		return true, response.Body.Close()
 	}, wait.WithContext(ctx), wait.WithTimeout(30*time.Second), wait.WithInterval(time.Second), wait.WithImmediate())
 	if err != nil {
-		return ctx, fmt.Errorf("reach Praxis LoadBalancer %s from the test host: %w (last request: %v)", address, err, lastRequestErr)
+		return "", fmt.Errorf("reach Praxis LoadBalancer %s from the test host: %w (last request: %v)", address, err, lastRequestErr)
 	}
-	return context.WithValue(ctx, gatewayURLKey{}, url), nil
+	return url, nil
 }
 
 func hasTrueCondition(obj *unstructured.Unstructured, conditionType, reason string) bool {

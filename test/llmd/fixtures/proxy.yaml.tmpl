@@ -1,12 +1,12 @@
 apiVersion: praxis.io/v1alpha1
 kind: Proxy
 metadata:
-  name: llmd-proxy
+  name: {{ .Name }}
   namespace: llmd-e2e
 spec:
   image: {{ printf "%q" .Image }}
   service:
-    type: LoadBalancer
+    type: {{ .ServiceType }}
   insecureOptions:
     allowPrivateEndpoints: true
     allowPrivateUpstreams: true

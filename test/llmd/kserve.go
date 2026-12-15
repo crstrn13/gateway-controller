@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -115,11 +116,11 @@ func applyKServeResource(ctx context.Context, manifest string, apply decoder.Han
 	return err
 }
 
-func llmService() *unstructured.Unstructured {
+func llmService(name string) *unstructured.Unstructured {
 	obj := &unstructured.Unstructured{}
 	obj.SetAPIVersion("serving.kserve.io/v1alpha2")
 	obj.SetKind("LLMInferenceService")
-	obj.SetName(modelService)
+	obj.SetName(name)
 	obj.SetNamespace(fixtureNamespace)
 	return obj
 }
@@ -129,22 +130,15 @@ func installModel(ctx context.Context, r *resources.Resources, apply decoder.Han
 	if err := r.Create(ctx, cm); err != nil {
 		return err
 	}
-	indent := func(source, padding string) string {
-		return padding + strings.ReplaceAll(strings.TrimSuffix(source, "\n"), "\n", "\n"+padding)
-	}
-	manifest, err := renderFixture("llminferenceservice.yaml.tmpl", map[string]string{
-		"WorkerPod":    indent(workerPod, "    "),
-		"PickerConfig": indent(prefixPicker, "          "),
-	})
-	if err != nil {
+	if err := applyModel(ctx, apply, modelService, workerCount); err != nil {
 		return err
 	}
-	if err := applyKServeResource(ctx, string(manifest), apply); err != nil {
-		return fmt.Errorf("apply LLMInferenceService: %w", err)
-	}
+	return waitForModelChildren(ctx, r, modelService)
+}
 
-	svc := llmService()
-	if err := r.Get(ctx, modelService, fixtureNamespace, svc); err != nil {
+func waitForModelChildren(ctx context.Context, r *resources.Resources, name string) error {
+	svc := llmService(name)
+	if err := r.Get(ctx, name, fixtureNamespace, svc); err != nil {
 		return err
 	}
 	pool := &unstructured.Unstructured{}
@@ -154,10 +148,10 @@ func installModel(ctx context.Context, r *resources.Resources, apply decoder.Han
 		name string
 		obj  k8s.Object
 	}{
-		{workerDeployment, &appsv1.Deployment{}},
-		{pickerDeployment, &appsv1.Deployment{}},
-		{pickerService, &corev1.Service{}},
-		{modelService + "-inference-pool", pool},
+		{name + "-kserve", &appsv1.Deployment{}},
+		{name + "-kserve-router-scheduler", &appsv1.Deployment{}},
+		{name + "-epp", &corev1.Service{}},
+		{name + "-inference-pool", pool},
 	} {
 		err := wait.For(func(ctx context.Context) (bool, error) {
 			if err := r.Get(ctx, child.name, fixtureNamespace, child.obj); err != nil {
@@ -174,6 +168,24 @@ func installModel(ctx context.Context, r *resources.Resources, apply decoder.Han
 		if err != nil {
 			return fmt.Errorf("wait for KServe-owned %s: %w", child.name, err)
 		}
+	}
+	return nil
+}
+
+func applyModel(ctx context.Context, apply decoder.HandlerFunc, name string, replicas int) error {
+	indent := func(source, padding string) string {
+		return padding + strings.ReplaceAll(strings.TrimSuffix(source, "\n"), "\n", "\n"+padding)
+	}
+	manifest, err := renderFixture("llminferenceservice.yaml.tmpl", map[string]string{
+		"Name": name, "Replicas": strconv.Itoa(replicas),
+		"WorkerPod":    indent(workerPod, "    "),
+		"PickerConfig": indent(prefixPicker, "          "),
+	})
+	if err != nil {
+		return err
+	}
+	if err := applyKServeResource(ctx, string(manifest), apply); err != nil {
+		return fmt.Errorf("apply LLMInferenceService %s: %w", name, err)
 	}
 	return nil
 }
@@ -222,7 +234,7 @@ func setModelField(t *testing.T, ctx context.Context, r *resources.Resources, va
 	t.Helper()
 	g := NewWithT(t)
 	fields := append([]string{"spec"}, path...)
-	svc := llmService()
+	svc := llmService(modelService)
 	g.Expect(r.Get(ctx, modelService, fixtureNamespace, svc)).To(Succeed())
 	original, found, err := unstructured.NestedFieldCopy(svc.Object, fields...)
 	g.Expect(err).NotTo(HaveOccurred())
@@ -230,7 +242,7 @@ func setModelField(t *testing.T, ctx context.Context, r *resources.Resources, va
 	update := func(ctx context.Context, value any, present bool) {
 		t.Helper()
 		g.Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			current := llmService()
+			current := llmService(modelService)
 			if err := r.Get(ctx, modelService, fixtureNamespace, current); err != nil {
 				return err
 			}
