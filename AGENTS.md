@@ -183,16 +183,15 @@ When modifying controllers or adding new ones:
 - CEL validation rules (x-kubernetes-validations) are enforced at admission time
 - Don't duplicate apiserver validation in the controller
 
-**Logging:**
-- Use `log.V(1).Info("reconciling {resource}", "name", req.Name, "namespace", req.Namespace)` at the start (debug level)
-- Use `log.Error(err, "...")` only for actual failures
-- Include resource identifiers (name, namespace) in log messages
+## Observability
 
-**Status conditions:**
-- Use `apimeta.SetStatusCondition` with a `metav1.Condition` literal; leave `LastTransitionTime` unset
-- Use the condition type and reason constants the resource's API package declares (or package-level reason constants where the API package does not declare them); keep all reasons aligned with `docs/status-reference.md`
-- Always include a human-readable message, length-bounded with `truncateToRuneBoundary` whenever it includes error or spec text
-- Set `observedGeneration` to `resource.Generation`
+Metrics, logs, and status conditions follow the conventions in
+[docs/observability-conventions.md](docs/observability-conventions.md): every
+failure gets at least one signal (a condition for the user, a metric for the
+operator, a log for the engineer), metric labels stay bounded, logs never leak
+Secret values, and status conditions carry stable reasons and an honest
+`observedGeneration`. See [docs/observability.md](docs/observability.md) for the
+signals available today and how to access them.
 
 ## Project Conventions
 

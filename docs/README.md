@@ -11,6 +11,7 @@ Service the Praxis gateway runtime needs.
 | [Getting started](getting-started.md) | From a kind cluster to serving traffic; the status progression a converging Proxy goes through. |
 | [API reference](api-reference.md) | Proxy and Policy fields, defaults, constraints; the admission-vs-controller validation split; immutability rules; generated resources. |
 | [Status reference](status-reference.md) | Every condition type and reason the controllers write, the status fields, and what status deliberately does not claim. |
+| [Observability](observability.md) | The conditions, metrics and logs the controller emits, what each signal answers, and how to access them (kubectl, metrics endpoint, Prometheus). |
 | [Operations](operations.md) | The reload/rollout/scale matrix, rollback semantics, unresolved-reference polling, RBAC footprint, security posture, known limitations. |
 | [File dependencies guide](guides/file-dependencies.md) | ConfigMap walkthrough with HTTP results, ServiceAccount token references, and a TLS client-certificate reference. |
 | [Stalled token withdrawal runbook](runbooks/withdraw-service-account-token.md) | Identify and stop old token-bearing Pods, prevent recreation and recover while keeping the projection withdrawn. |

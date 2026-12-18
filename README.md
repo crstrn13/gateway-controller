@@ -13,6 +13,8 @@ gateway runtime needs.
   constraints, and the validation split between admission and the controller.
 - [Status reference](docs/status-reference.md) — every condition type and
   reason, and what status does and does not claim.
+- [Observability](docs/observability.md) — the conditions, metrics and logs the
+  controller emits, and how to access them.
 - [Operations](docs/operations.md) — the reload/rollout/scale matrix, rollback,
   unresolved-reference polling, RBAC and security posture, known limitations.
 - [File dependencies](docs/guides/file-dependencies.md) — Secrets, ConfigMaps
