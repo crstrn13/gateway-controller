@@ -2,12 +2,14 @@ package integration
 
 import (
 	"context"
+	"fmt"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -23,6 +25,13 @@ func validProxySpec() praxisv1alpha1.ProxySpec {
 		Listeners: []praxisv1alpha1.Listener{
 			{Name: "http", Port: 8080},
 		},
+	}
+}
+
+func validCluster(name string) praxisv1alpha1.ProxyCluster {
+	return praxisv1alpha1.ProxyCluster{
+		Name:      name,
+		Endpoints: []praxisv1alpha1.ClusterEndpoint{{Address: "backend:8080"}},
 	}
 }
 
@@ -302,7 +311,144 @@ var _ = Describe("Proxy CRD", func() {
 					}},
 				}}
 			}),
+		Entry("a cluster with an empty name", "cluster-empty-name",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{validCluster("")}
+			}),
+		Entry("a cluster name with invalid characters", "cluster-bad-name",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{validCluster("a.b")}
+			}),
+		Entry("duplicate cluster names", "cluster-duplicate-names",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{validCluster("backend"), validCluster("backend")}
+			}),
+		Entry("a cluster without endpoints", "cluster-no-endpoints",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{{Name: "backend"}}
+			}),
+		Entry("a cluster with an empty endpoint list", "cluster-empty-endpoints",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				c := validCluster("backend")
+				c.Endpoints = []praxisv1alpha1.ClusterEndpoint{}
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{c}
+			}),
+		Entry("duplicate cluster endpoint addresses", "cluster-duplicate-endpoints",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				c := validCluster("backend")
+				c.Endpoints = append(c.Endpoints, c.Endpoints[0])
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{c}
+			}),
+		Entry("a cluster endpoint address without a port", "cluster-endpoint-no-port",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				c := validCluster("backend")
+				c.Endpoints[0].Address = "backend"
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{c}
+			}),
+		Entry("a cluster endpoint weight above the maximum", "cluster-weight-too-high",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				c := validCluster("backend")
+				c.Endpoints[0].Weight = new(int32(1001))
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{c}
+			}),
+		Entry("a zero cluster timeout", "cluster-zero-timeout",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				c := validCluster("backend")
+				c.ReadTimeoutMs = new(int32(0))
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{c}
+			}),
+		Entry("a connection timeout above the total connection timeout", "cluster-connect-over-total",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				c := validCluster("backend")
+				c.ConnectionTimeoutMs = new(int32(2000))
+				c.TotalConnectionTimeoutMs = new(int32(1000))
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{c}
+			}),
+		Entry("a cluster authority setting both value and from", "cluster-authority-both",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				c := validCluster("backend")
+				c.HTTP = &praxisv1alpha1.ClusterHTTP{Authority: &praxisv1alpha1.ClusterAuthority{
+					Value: new("api.example.com"),
+					From:  new(praxisv1alpha1.AuthoritySourceEndpoint),
+				}}
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{c}
+			}),
+		Entry("a cluster authority setting neither value nor from", "cluster-authority-none",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				c := validCluster("backend")
+				c.HTTP = &praxisv1alpha1.ClusterHTTP{Authority: &praxisv1alpha1.ClusterAuthority{}}
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{c}
+			}),
+		Entry("an unknown cluster HTTP version", "cluster-bad-http-version",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				c := validCluster("backend")
+				c.HTTP = &praxisv1alpha1.ClusterHTTP{Version: new(praxisv1alpha1.HTTPVersion("http3"))}
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{c}
+			}),
+		Entry("a non-canonical cluster application protocol", "cluster-bad-app-protocol",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				c := validCluster("backend")
+				c.HTTP = &praxisv1alpha1.ClusterHTTP{ApplicationProtocol: new("OpenAI")}
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{c}
+			}),
+		Entry("a relative cluster base path", "cluster-relative-base-path",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				c := validCluster("backend")
+				c.HTTP = &praxisv1alpha1.ClusterHTTP{BasePath: new("v1")}
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{c}
+			}),
 	)
+
+	// Cluster config is schemaless, so only a read-back proves nested
+	// fields survive pruning; typed fields are read back alongside it.
+	It("persists cluster fields and nested config", func(ctx context.Context) {
+		proxy := &praxisv1alpha1.Proxy{
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: "clusters-",
+				Namespace:    "default",
+			},
+			Spec: validProxySpec(),
+		}
+		const config = `{"load_balancer_strategy":{"ring_hash":{"virtual_nodes":5}},"health_check":{"interval_ms":1000}}`
+		cluster := praxisv1alpha1.ProxyCluster{
+			Name: "summarizer",
+			Endpoints: []praxisv1alpha1.ClusterEndpoint{{
+				Address:  "sim:8000",
+				Weight:   new(int32(2)),
+				Metadata: map[string]string{"tier": "a"},
+				Priority: new(int32(1)),
+				Zone:     new("z1"),
+			}},
+			HTTP: &praxisv1alpha1.ClusterHTTP{
+				Authority:           &praxisv1alpha1.ClusterAuthority{From: new(praxisv1alpha1.AuthoritySourceEndpoint)},
+				ApplicationProtocol: new("openai_chat_completions"),
+				InputModalities:     []praxisv1alpha1.InputModality{praxisv1alpha1.InputModalityText},
+				Version:             new(praxisv1alpha1.HTTPVersionH2),
+				BasePath:            new("/v1"),
+			},
+			TLS:                     &praxisv1alpha1.ClusterTLS{},
+			ReadTimeoutMs:           new(int32(300000)),
+			MaxConnections:          new(int32(10)),
+			TrustedPrivateEndpoints: []string{"sim"},
+			Config:                  &runtime.RawExtension{Raw: []byte(config)},
+		}
+		proxy.Spec.Clusters = []praxisv1alpha1.ProxyCluster{cluster}
+		Expect(k8sClient.Create(ctx, proxy)).To(Succeed())
+		DeferCleanup(func(ctx context.Context) error {
+			return client.IgnoreNotFound(k8sClient.Delete(ctx, proxy))
+		})
+
+		got := &praxisv1alpha1.Proxy{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), got)).To(Succeed())
+		Expect(got.Spec.Clusters).To(HaveLen(1))
+		gotCluster := got.Spec.Clusters[0]
+		Expect(gotCluster.Config).NotTo(BeNil())
+		Expect(gotCluster.Config.Raw).To(MatchJSON(config))
+		// An empty tls object enables TLS, so it must survive the round trip.
+		Expect(gotCluster.TLS).NotTo(BeNil())
+		gotCluster.Config, cluster.Config = nil, nil
+		Expect(gotCluster).To(Equal(cluster))
+	})
 
 	// These cover the file-reference projection shape on an inline filter:
 	// exactly one of secretRef/configMapRef, optionally scoped to one key.
@@ -538,5 +684,201 @@ var _ = Describe("Policy CRD", func() {
 		Expect(err).To(HaveOccurred(), "the apiserver should reject both secretRef and configMapRef set")
 		Expect(apierrors.IsInvalid(err)).To(BeTrue(),
 			"expected a schema validation error, got: %v", err)
+	})
+})
+
+// observabilitySpec returns a valid spec with every observability field set
+// to a non-default value, so read-back assertions prove explicit false/zero
+// values persist instead of being pruned or defaulted away.
+func observabilitySpec() praxisv1alpha1.ProxySpec {
+	return praxisv1alpha1.ProxySpec{
+		Image: "example.com/praxis:latest",
+		Listeners: []praxisv1alpha1.Listener{
+			{Name: "http", Port: 8080},
+		},
+		Admin: &praxisv1alpha1.Admin{
+			MetricsAddress: "127.0.0.1:19902",
+		},
+		Runtime: &praxisv1alpha1.ProxyRuntime{
+			Logging: &praxisv1alpha1.RuntimeLogging{
+				Output:      new("stderr"),
+				NonBlocking: new(false),
+			},
+			LogOverrides: []praxisv1alpha1.LogOverride{
+				{Module: "praxis_filter::pipeline", Level: "debug"},
+			},
+		},
+		Metrics: &praxisv1alpha1.ProxyMetrics{
+			FilterDuration: new(false),
+		},
+		Telemetry: &praxisv1alpha1.Telemetry{
+			ServiceName:     "praxis-edge",
+			OTLPEndpoint:    "http://collector.observability:4317",
+			SamplingRatePpm: new(int32(0)),
+		},
+	}
+}
+
+var _ = Describe("Proxy observability fields", func() {
+	It("accepts every observability field and reads explicit false/zero values back", func(ctx context.Context) {
+		proxy := &praxisv1alpha1.Proxy{
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: "observability-full-",
+				Namespace:    "default",
+			},
+			Spec: observabilitySpec(),
+		}
+		Expect(k8sClient.Create(ctx, proxy)).To(Succeed(),
+			"a Proxy with every observability field set should be admitted")
+		DeferCleanup(func(ctx context.Context) error {
+			return client.IgnoreNotFound(k8sClient.Delete(ctx, proxy))
+		})
+
+		got := &praxisv1alpha1.Proxy{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), got)).To(Succeed())
+
+		By("admin with only metricsAddress")
+		Expect(got.Spec.Admin).NotTo(BeNil())
+		Expect(got.Spec.Admin.Address).To(Equal(""), "an unset address must stay absent, not render as a key")
+		Expect(got.Spec.Admin.MetricsAddress).To(Equal("127.0.0.1:19902"))
+
+		By("runtime logging and overrides")
+		Expect(got.Spec.Runtime).NotTo(BeNil())
+		Expect(got.Spec.Runtime.Logging).NotTo(BeNil())
+		Expect(*got.Spec.Runtime.Logging.Output).To(Equal("stderr"))
+		Expect(*got.Spec.Runtime.Logging.NonBlocking).To(BeFalse(),
+			"explicit nonBlocking false must persist, not be dropped or defaulted")
+		Expect(got.Spec.Runtime.LogOverrides).To(HaveLen(1))
+		Expect(got.Spec.Runtime.LogOverrides[0].Module).To(Equal("praxis_filter::pipeline"),
+			"module paths contain colons, which the pattern must allow")
+		Expect(got.Spec.Runtime.LogOverrides[0].Level).To(Equal("debug"))
+
+		By("metrics")
+		Expect(got.Spec.Metrics).NotTo(BeNil())
+		Expect(*got.Spec.Metrics.FilterDuration).To(BeFalse(),
+			"explicit filterDuration false must persist, not be dropped or defaulted")
+
+		By("telemetry")
+		Expect(got.Spec.Telemetry).NotTo(BeNil())
+		Expect(got.Spec.Telemetry.ServiceName).To(Equal("praxis-edge"))
+		Expect(got.Spec.Telemetry.OTLPEndpoint).To(Equal("http://collector.observability:4317"))
+		Expect(*got.Spec.Telemetry.SamplingRatePpm).To(Equal(int32(0)),
+			"explicit samplingRatePpm 0 must persist: it is a valid config (new roots unsampled), not an off switch")
+	})
+
+	It("accepts the pre-relaxation admin shape (address only)", func(ctx context.Context) {
+		spec := validProxySpec()
+		spec.Admin = &praxisv1alpha1.Admin{Address: "127.0.0.1:19901"}
+		proxy := &praxisv1alpha1.Proxy{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "admin-address-only-", Namespace: "default"},
+			Spec:       spec,
+		}
+		Expect(k8sClient.Create(ctx, proxy)).To(Succeed(),
+			"the old admin shape must remain valid after the address relaxation")
+		DeferCleanup(func(ctx context.Context) error {
+			return client.IgnoreNotFound(k8sClient.Delete(ctx, proxy))
+		})
+
+		got := &praxisv1alpha1.Proxy{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), got)).To(Succeed())
+		Expect(got.Spec.Admin.Address).To(Equal("127.0.0.1:19901"))
+		Expect(got.Spec.Admin.MetricsAddress).To(Equal(""))
+	})
+
+	It("rejects an explicitly empty admin address", func(ctx context.Context) {
+		// The typed client omits empty strings.
+		proxy := &unstructured.Unstructured{}
+		proxy.SetGroupVersionKind(praxisv1alpha1.GroupVersion.WithKind("Proxy"))
+		proxy.SetNamespace("default")
+		proxy.SetGenerateName("observability-")
+		proxy.Object["spec"] = map[string]any{
+			"image":     "example.com/praxis:latest",
+			"listeners": []any{map[string]any{"name": "http", "port": int64(8080)}},
+			"admin":     map[string]any{"address": ""},
+		}
+		err := k8sClient.Create(ctx, proxy, client.DryRunAll)
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected invalid address, got %v", err)
+		Expect(err.Error()).To(ContainSubstring("spec.admin.address"))
+	})
+
+	DescribeTable("rejects unsupported observability settings", func(
+		ctx context.Context, field string, change func(*praxisv1alpha1.ProxySpec),
+	) {
+		proxy := &praxisv1alpha1.Proxy{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "observability-", Namespace: "default"},
+			Spec:       observabilitySpec(),
+		}
+		change(&proxy.Spec)
+		err := k8sClient.Create(ctx, proxy, client.DryRunAll)
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected invalid %s, got %v", field, err)
+		Expect(err.Error()).To(ContainSubstring(field))
+	},
+		Entry("neither admin address", "at least one of address or metricsAddress", func(s *praxisv1alpha1.ProxySpec) {
+			s.Admin = &praxisv1alpha1.Admin{}
+		}),
+		Entry("file logging", "logging.output", func(s *praxisv1alpha1.ProxySpec) {
+			s.Runtime.Logging.Output = new("file")
+		}),
+		Entry("unknown level", "level", func(s *praxisv1alpha1.ProxySpec) {
+			s.Runtime.LogOverrides[0].Level = "verbose"
+		}),
+		Entry("duplicate modules", "logOverrides", func(s *praxisv1alpha1.ProxySpec) {
+			s.Runtime.LogOverrides = append(s.Runtime.LogOverrides, s.Runtime.LogOverrides[0])
+		}),
+		Entry("more than 64 overrides", "logOverrides", func(s *praxisv1alpha1.ProxySpec) {
+			for i := range 64 {
+				s.Runtime.LogOverrides = append(s.Runtime.LogOverrides,
+					praxisv1alpha1.LogOverride{Module: fmt.Sprintf("mod%d", i), Level: "info"})
+			}
+		}),
+		Entry("negative rate", "samplingRatePpm", func(s *praxisv1alpha1.ProxySpec) {
+			s.Telemetry.SamplingRatePpm = new(int32(-1))
+		}),
+		Entry("rate above one million", "samplingRatePpm", func(s *praxisv1alpha1.ProxySpec) {
+			s.Telemetry.SamplingRatePpm = new(int32(1000001))
+		}),
+		Entry("blank service name", "serviceName", func(s *praxisv1alpha1.ProxySpec) {
+			s.Telemetry.ServiceName = " \t "
+		}),
+		Entry("blank endpoint", "otlpEndpoint", func(s *praxisv1alpha1.ProxySpec) {
+			s.Telemetry.OTLPEndpoint = "  "
+		}),
+		Entry("endpoint with userinfo", "otlpEndpoint", func(s *praxisv1alpha1.ProxySpec) {
+			s.Telemetry.OTLPEndpoint = "https://user@example.org:4317"
+		}),
+		Entry("endpoint with query string", "otlpEndpoint", func(s *praxisv1alpha1.ProxySpec) {
+			s.Telemetry.OTLPEndpoint = "https://example.org:4317?key=value"
+		}),
+	)
+
+	for _, module := range []string{
+		"has space", "praxis-filter", "praxis.filter", "foo:bar", "9foo", "mod::", "mod::9foo", "::foo",
+	} {
+		It("rejects invalid module "+module, func(ctx context.Context) {
+			proxy := &praxisv1alpha1.Proxy{
+				ObjectMeta: metav1.ObjectMeta{GenerateName: "observability-", Namespace: "default"},
+				Spec:       observabilitySpec(),
+			}
+			proxy.Spec.Runtime.LogOverrides[0].Module = module
+			err := k8sClient.Create(ctx, proxy, client.DryRunAll)
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected invalid module, got %v", err)
+			Expect(err.Error()).To(ContainSubstring("module"))
+		})
+	}
+
+	It("accepts sampling rates at both bounds", func(ctx context.Context) {
+		for _, rate := range []int32{0, 1000000} {
+			spec := validProxySpec()
+			spec.Telemetry = &praxisv1alpha1.Telemetry{SamplingRatePpm: new(rate)}
+			proxy := &praxisv1alpha1.Proxy{
+				ObjectMeta: metav1.ObjectMeta{GenerateName: "sampling-bounds-", Namespace: "default"},
+				Spec:       spec,
+			}
+			Expect(k8sClient.Create(ctx, proxy)).To(Succeed(),
+				"samplingRatePpm %v is a valid config: the bounds are inclusive", rate)
+			DeferCleanup(func(ctx context.Context) error {
+				return client.IgnoreNotFound(k8sClient.Delete(ctx, proxy))
+			})
+		}
 	})
 })

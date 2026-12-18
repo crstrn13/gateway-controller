@@ -13,8 +13,8 @@ unverified.
 
 | Milestone | What a Core API user can do when complete | Current boundary |
 | --- | --- | --- |
-| M1 — Same-namespace files | Reference same-namespace Secrets/ConfigMaps from inline filters and Policies, receive read-only mounts and dependency status, and have source events re-resolve affected consumers. | Mounting and Policy publication are implemented. General source watches, cache/importer safety, guide completion and runtime evidence remain open. |
-| M2 — ServiceAccount tokens | Select workload identity, project tokens, consume them through inline/Policy aliases, withdraw projections under failure conditions and follow verified rotation/withdrawal guidance. | Identity, account checks, mounts and inline/Policy aliases are implemented; checkpoint B passed. Cross-namespace Secret/ConfigMap sources remain blocked. Checkpoint C and 2D-1 are also required before broader use. |
+| M1 — Same-namespace files | Reference same-namespace Secrets/ConfigMaps from inline filters and Policies, receive read-only mounts and dependency status, and have source events re-resolve affected consumers. | Complete. Operator guidance, file-backed Policy decisions, source recovery, mount-layout rollouts and revision cleanup are verified. Reload behaviour remains consumer-specific. |
+| M2 — ServiceAccount tokens | Select workload identity, project tokens at resolved inline/Policy alias paths, withdraw projections under failure conditions and follow verified withdrawal guidance. | Checkpoints A–C, 2D-1 configuration checks and 2D-3 workload withdrawal/recovery passed. Operator examples and the runbook remain in 2D-4. Cross-namespace Secret/ConfigMap sources remain blocked. |
 | M3 — Cross-namespace sources | Consume a Policy's Secret/ConfigMap dependencies across namespaces through synchronised, controller-owned copies. | Proposed; not required for M2 token aliases. |
 | M4 — Revision lifecycle | Benefit from broader revision reuse/cleanup and reload refinements, including interaction with cross-namespace copies. | Proposed; M1 already provides mount-layout isolation and M2 must implement token withdrawal. |
 
@@ -56,8 +56,10 @@ not manage ServiceAccounts or receiver-specific RBAC bindings.
 Cover declaration validation, automatic token mount behaviour, missing-account
 and missing-declaration status/recovery, deterministic paths, additions,
 audience/lifetime and identity changes, and withdrawal while references remain.
-Include runtime verification of token identity, audience, rotation and mount
-removal, plus operator examples. Withdrawal behaviour is required in M2 and
+Verify generated ServiceAccount selection, audience/lifetime fields, mount
+settings and alias paths, primarily through unit/envtest coverage. Include real
+rollout and mount-specification removal checks, plus operator examples.
+Withdrawal behaviour is required in M2 and
 must not be deferred to the broader revision lifecycle milestone.
 
 Removing a declaration updates the Deployment and initiates a rollout even
@@ -75,8 +77,9 @@ required. Cross-namespace Policy reference handling must distinguish a token
 declaration on the consuming Proxy from a source in the Policy's namespace.
 
 The [detailed M2 plan](core-file-references-m2-plan.md) contains the finalised
-contract and 13 consolidated tasks (six complete, seven pending), retaining
-all original acceptance checks and verification requirements.
+contract and 12 active tasks (eleven complete, one pending). The agreed
+controller boundary retires 2D-2's runtime rotation proof and replaces 2D-1's
+Guardrails authentication fixture with controller resource/configuration checks.
 It defines defaults/bounds, Proxy-scoped token paths, revision rules, status and
 ServiceAccount metadata watches/direct reads. Pod automatic mounting is left to
 Kubernetes and the selected ServiceAccount, including with an empty inventory.
@@ -85,18 +88,32 @@ default token mount. Tasks 2A-1 through 2A-3 are implemented and reviewed;
 2A-3 is merged in #149 (`389e01e`) and 2A-4 is committed as `8ad06c6`, using
 the Secret metadata-watch foundation merged in #146 (`e3ef03f`). Checkpoint A
 and inline and Policy token aliases are implemented; checkpoint B passed.
-M1 ConfigMap conversion and general source routing
-still need to pass before declaring M2 complete. M1 1F has two remaining
-handoffs: 1F-i for cache/importer safety and 1F-ii for source routing with
-integration coverage.
+Task 2C-1a implements the narrow withdrawal mechanism and core concurrency
+tests; 2C-1b verifies the controller failure matrix. Task 2C-2 completes
+projection/reference status and real-apiserver lifecycle checks. Checkpoint C
+passed on 2026-12-17; verification and review evidence is recorded in the M2 plan.
+M1 ConfigMap conversion and general source routing are implemented and verified
+in the combined 1F change. Its cache/importer and source-routing stages retain
+separate acceptance checks in the M1 plan. M1 operator guidance and runtime
+acceptance checks are complete, including file-backed Policy decisions and
+source/removal lifecycle coverage. M2's runtime requirements remain separate.
 
 Checkpoint B, after account resolution and both token-reference handoffs, is
 the first usable alias-based flow for controlled integration. Broader use also
-requires checkpoint C's withdrawal guarantees and 2D-1's authenticated runtime
-request. Rotation, runtime withdrawal and operator guidance remain completion
-requirements. Consolidated Task 2D-4 retains the prominent warning and verified
+requires checkpoint C's withdrawal guarantees and 2D-1's generated resource
+and configuration checks. Task 2D-3 verifies real workload withdrawal,
+stalled-rollout diagnostics and recovery. Operator guidance remains a completion
+requirement. Consolidated Task 2D-4 retains the prominent warning and verified
 revocation runbook, including administrator action when a stalled rollout
 leaves old Pods using and renewing withdrawn tokens.
+
+The controller selects identity, renders projections and paths, and reconciles
+workload changes and status. Task 2D-1 verifies generated ServiceAccount,
+projection and mount specifications and matching inline/Policy paths.
+Kubernetes issues and projects tokens and executes rollouts. Guardrails
+authentication, token rotation behaviour and runtime
+credential consumption are outside this milestone's acceptance criteria. No
+runtime reread documentation is required.
 
 ## M3 — Cross-namespace delivery
 

@@ -5,6 +5,9 @@ gateway and how, what happens when things fail, and the resource-access and
 security posture it runs with. The [status reference](status-reference.md)
 covers what status reports; this covers what the controller actually does.
 
+For administrator intervention during a stalled token withdrawal, use the
+[ServiceAccount token withdrawal runbook](runbooks/withdraw-service-account-token.md).
+
 ## Configuration changes: the reload matrix
 
 Kubernetes [triggers a Deployment rollout](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#updating-a-deployment)
@@ -17,8 +20,8 @@ ConfigMap names. A change to `publishedRevision` alone does not trigger a rollou
 | Hash | Inputs | Purpose |
 |---|---|---|
 | Desired/published revision | Rendered main configuration, `spec.image`, `spec.secretEnv` declarations, `spec.serviceAccountName`, and the canonical token projection plan. | `status.desiredRevision` records publication intent. The same hash becomes `status.publishedRevision` after publication succeeds. |
-| Startup revision | `spec.listeners`, `spec.admin`, `spec.insecureOptions`, image, Secret environment declarations, ServiceAccount name, and the canonical token projection plan. | Written to the Pod template's `praxis.io/startup-revision` annotation. A changed value triggers a rollout. |
-| Mount-layout key | File source kinds, namespaces and names, consuming chains, selected keys, whole-source selections, mount paths, generated Policy document filenames, ServiceAccount name, and the canonical token projection plan. | Determines generated ConfigMap names. Changed names change the Pod template's volume references and trigger a rollout. |
+| Startup revision | `spec.listeners`, `spec.admin`, `spec.insecureOptions`, image, Secret environment declarations, ServiceAccount name, and the canonical token projection plan, plus `spec.runtime.logging` and `spec.telemetry` **when set** — unset fields contribute nothing, so a controller upgrade does not roll proxies that use neither. | Written to the Pod template's `praxis.io/startup-revision` annotation. A changed value triggers a rollout. |
+| Mount-layout key | File source kinds, namespaces and names, consuming chains, selected keys, whole-source selections, mount paths, generated Policy document filenames, ServiceAccount name, the canonical token projection plan, metrics bind and collector endpoint. | Determines generated ConfigMap names. Changed names change the Pod template's volume references and trigger a rollout. |
 
 The desired/published revision hashes the rendered **main** configuration, not
 every mounted file. Referenced Secret and ConfigMap contents, issued token values,
@@ -26,6 +29,11 @@ and generated Policy document contents are excluded from all three hashes.
 Listener TLS mounts are covered by the startup revision rather than the
 mount-layout key. File projections and Policy document filenames are sorted;
 validation-only required keys are excluded from the layout key.
+
+A change to `admin.metricsAddress` or `telemetry.otlpEndpoint` selects a new
+ConfigMap pair. A pod restarting during the rollout keeps its old configuration
+alongside its original readiness probe and Secret references. The controller
+prunes superseded ConfigMaps after the rollout completes.
 
 The controller computes `desiredRevision` before publication and assigns
 `publishedRevision` after the configuration, Deployment and Service writes
@@ -47,10 +55,14 @@ publication succeeds.
 
 | Change | Mechanism | Pod impact |
 |---|---|---|
-| Filter chain contents — filters, inline configs, conditions, chain-level conditions, policy filter options (with file projections and Policy document filenames unchanged) | ConfigMap update only | **Hot reload**: Praxis's config watcher reloads without restarting pods. |
+| Filter chain contents — filters, inline configs, conditions, chain-level conditions, policy filter options (with file projections and Policy document filenames unchanged); `clusters` | ConfigMap update only | **Hot reload**: Praxis's config watcher reloads without restarting pods. |
 | Inline-filter or Policy `files` — a change to effective sources, selected keys or mount paths | New layout-keyed ConfigMaps and pod template | **Rollout**: publish a new main configuration and, where needed, documents ConfigMap so surviving pods do not reload paths they cannot mount. Retain the previous ConfigMaps until rollout convergence. Reordering file declarations alone preserves the layout and projection order. |
 | Generated Policy document filenames — adding, removing or changing a mounted document path | New layout-keyed ConfigMaps and pod template | **Rollout**: keep the main configuration and its referenced documents together for each layout. |
-| `listeners` (name, port, bind, TLS), `admin`, `insecureOptions`, `image`, `secretEnv` | Pod template change (startup revision) | **Rollout**: replacement pods start with the new settings; old pods drain. |
+| `listeners` (name, port, bind, TLS), `admin` (either address), `insecureOptions`, `image`, `secretEnv` | Pod template change (startup revision) | **Rollout**: replacement pods start with the new settings; old pods drain. |
+| `runtime.logging` (output, nonBlocking) | Pod template change (startup revision) | **Rollout**: the runtime initializes its log subscriber once per process; a reload validates the block but does not re-initialize it. |
+| `telemetry` (serviceName, otlpEndpoint, samplingRatePpm) | Pod template change (startup revision) | **Rollout**: the runtime initializes its tracing provider once per process and ignores telemetry changes on reload, so the rollout is the only signal an edit took effect. |
+| `runtime.logOverrides` | ConfigMap update only | **Hot reload**: the config watcher re-applies module levels without restarting pods. Reordering the list also renders identical config. |
+| `metrics.filterDuration` | ConfigMap update only | **Hot reload**: the config watcher re-applies metric collection settings without restarting pods. |
 | `serviceAccountName` | All three hashes change; Pod ServiceAccount and ConfigMap references change | **Rollout**: replacement pods use the new identity. |
 | `serviceAccountTokens` — add, remove or rename a projection; change its audience or effective requested lifetime | All three hashes and token projection volumes change | **Rollout**: replacement pods use the new projection declarations. |
 | Reorder token declarations, or replace an omitted lifetime with `expirationSeconds: 3600` | Canonical token plan stays unchanged | None — no hash or Pod template change. |
@@ -121,14 +133,18 @@ the Proxy spec instead.
 
 ## Unresolved references
 
-Listener certificate Secrets are watched: creating, updating or deleting one
-enqueues every proxy whose listeners reference it, so both recovery and
-regression are reported without waiting for a poll. Other referenced Secrets
-(`secretEnv`, file sources) and file-source ConfigMaps are not watched. While
-one of those references is unresolved, the reconcile polls for it every 30
-seconds; after a successful reconcile no poll is scheduled, so a source
-deleted later is unnoticed until another event triggers a reconcile —
-`ResolvedRefs=True` goes stale in the meantime. Policies are watched: their create, edit, deletion, and
+Listener certificate Secrets and inline/Policy file-source Secrets and
+ConfigMaps are watched. Creation, data or metadata updates, deletion and
+recreation enqueue the consuming Proxies without a Proxy or Policy edit.
+Source indexes include unresolved references, so a later-created source can
+recover them; kind and namespace are part of each key. An unreferenced source
+enqueues no Proxies. Metadata-only edits still recheck resolution but do not
+change revisions or roll Pods.
+
+The reconcile retains its 30-second unresolved-reference poll as a fallback.
+Secrets referenced only by `secretEnv` have no event routing: recovery polls
+while unresolved, and deletion after resolution is noticed on a later reconcile.
+Policies are watched: their create, edit, deletion, and
 recreation events enqueue the referencing proxies. Proxy updates that
 change only `.status` reconcile nothing: the proxy controller filters
 them out, and the policy controller's Proxy watch enqueues policies
@@ -156,9 +172,10 @@ behavior when a reference is missing:
   retained Deployment references, so an unresolved reference in a spec
   change that has not published does not block replacement — only a Secret
   the published configuration itself needs, once missing, does.
-- A declared **file source** (an inline `files` Secret or ConfigMap) missing
+- A declared **file source** (an inline or Policy `files` Secret or ConfigMap) missing
   or lacking an explicitly-requested key: the same `UnresolvedRefs` reporting
-  and 30-second poll. A reference that selects a single `key` requires it
+  and 30-second fallback poll, with source events triggering earlier checks.
+  A reference that selects a single `key` requires it
   even when a sibling reference mounts the whole source; a whole-source
   projection tolerates any contents. Messages name the chain, kind, source,
   and key — never values. A `praxis://files` URI that is malformed or names
@@ -190,32 +207,31 @@ The access posture behind those grants:
 
 - **Secret contents are never cached.** Each reference resolves as one direct
   `Get` through the uncached reader. The manager does run one cluster-wide
-  Secret watch, for listener certificate rotation, but it is metadata-only
+  Secret watch, for listener certificates and file sources, but it is metadata-only
   (`PartialObjectMetadata`): the informer holds names, namespaces, labels and
   resource versions, never `data`. A cache transform additionally strips
   annotations and managed fields, because `kubectl apply` records the whole
   object — `data` included — in
   `kubectl.kubernetes.io/last-applied-configuration`.
-- **The Secret watch is unfiltered**, so it caches metadata for every Secret in
-  the cluster and wakes the controller on every Secret write. No selector can
-  describe the set a listener may reference: the Secrets are user-owned, so the
-  controller cannot label them, and selecting on `type=kubernetes.io/tls` would
-  drop events for the Opaque Secrets that reference resolution accepts today.
-  The fan-out of each event is bounded by the certificate field index below,
-  which maps an unreferenced Secret to no proxies.
-- **Child caches are label-scoped** on `app.kubernetes.io/managed-by:
-  gateway-controller`, bounding those informers to this controller's children
-  (three per Proxy) — the Secret metadata watch above is the one informer that
-  is not bounded this way. Owned children, Secrets, and file-source ConfigMaps
-  are read through the direct client because the scoped cache reports
-  unlabeled or foreign objects as
-  absent — which also keeps the adoption guard and the
-  `default/kubernetes` Service family read working.
+- **ConfigMap and Secret metadata watches are unfiltered**, retaining metadata
+  for all such objects cluster-wide in the shipped manager. Source and TLS
+  reference indexes bound event fan-out to affected consumers. User-owned
+  sources are never labelled or changed. ConfigMap metadata has the same
+  annotation/managed-field stripping as Secret metadata, and its informer also
+  delivers owned ConfigMap events. Contents are read through the direct reader,
+  including native and Policy-document publication reads in embedded managers
+  that omit `ClientOptions()`. Pruning lists metadata through that same informer.
+- **Deployment and Service caches are label-scoped** on
+  `app.kubernetes.io/managed-by: gateway-controller`. Direct reads keep foreign
+  and unlabelled children visible to ownership guards and permit the
+  `default/kubernetes` Service family read. ServiceAccounts have their own
+  unscoped metadata-only watch and direct content reads.
 - **Proxy and Policy informers stay unscoped** — their count is the
   controller's own usage.
-- Lists against the custom resources go through field indexes
-  (`.spec.filterChains.policyRef`, `.status.programmedBy`,
-  `.spec.listeners.tls.certificateRef`), not unbounded namespace lists.
+- Lists against the custom resources go through Policy-reference, ProgrammedBy,
+  TLS, ServiceAccount and file-source field indexes. Source lookup first finds
+  inline consumers and Policies by kind/namespace/name, then consuming Proxies
+  through the Policy-reference index. It does not scan every Proxy or Policy.
 
 ## Secret handling
 
@@ -233,8 +249,10 @@ Rotation changes none of the three hashes and triggers no rollout. The runtime
 must reread the file to serve the replacement; see the
 [listener TLS guide](guides/listener-tls.md) for supported-runtime behaviour.
 
-Secrets referenced only by `secretEnv` or file sources do not enqueue proxies
-when their content changes. Consumers of mounted files must reread them.
+Secret file-source changes also enqueue their inline and Policy consumers.
+Successful re-resolution does not prove a runtime reload: consumers of mounted
+files must reread them. Secrets referenced only by `secretEnv` do not enqueue
+Proxies when their content changes.
 [Secret environment values remain fixed until the container restarts](https://kubernetes.io/docs/tasks/inject-data-application/distribute-credentials-secure/#define-container-environment-variables-using-secret-data).
 Any `spec.secretEnv` change
 edits the pod template and rolls out new pods (the field is part of the
@@ -265,10 +283,11 @@ missing, the cache never syncs, the manager exits on the two-minute
 only the Secret path. Both probes are liveness/readiness pings and do not
 distinguish this state.
 
-The admin interface of the Praxis runtime performs no authentication; the
-controller only publishes non-loopback admin binds when
-`insecureOptions.allowPublicAdmin` is set (see the
-[API reference](api-reference.md#admin-and-insecure-options)).
+The management and metrics listeners are unauthenticated. Publishing a
+non-loopback management address requires `insecureOptions.allowPublicAdmin`.
+The separate metrics listener accepts non-loopback binds independently.
+Restrict access to trusted scrapers. See the
+[API reference](api-reference.md#admin-and-insecure-options).
 
 The other `insecureOptions` — `allowPrivateEndpoints` and
 `allowPrivateUpstreams` — relax the runtime's private-address (SSRF)
@@ -316,6 +335,10 @@ Current behavior, tracked in issues — documented as-is, not promised:
 
 ## Scaling notes
 
+- ConfigMap, Secret and ServiceAccount metadata caches grow with cluster-wide
+  resource counts, independently of how many sources Proxies reference.
+  ConfigMap and Secret payloads and annotations are excluded. Source-reference
+  indexes bound event fan-out to affected consumers, not informer memory.
 - A rendered proxy ConfigMap embeds the rendered entry of every referenced
   policy (its typed filter options), and the per-proxy policies ConfigMap
   embeds a copy of each referenced document, so N proxies referencing one
@@ -338,6 +361,7 @@ measured.
 The manager serves Prometheus metrics on plain HTTP port 8080 (disabled by
 default; the shipped Deployment enables it): reconcile outcomes per
 controller, unresolved-reference polling load, failed child publications by
-stage, and policy status-write conflicts by writer. The
+stage, the number of Proxies with failed publications and policy status-write
+conflicts by writer. The
 [README](../README.md#operator-metrics) documents the full set, what each
 metric claims, and how to scrape it.

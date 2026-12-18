@@ -56,7 +56,7 @@ discover it natively — keep them symlinks, and edit the file under
 
 ## Requirements
 
-- Go 1.20+
+- Go 1.26+
 - kubectl for cluster interaction
 - kind for local testing
 - golangci-lint for linting
@@ -94,6 +94,19 @@ From praxis-proxy conventions:
 - No AI-authored or AI-signed-off commits accepted
 - PRs limited to 750 lines of production code (tests/docs excluded)
 - PR descriptions required (what & why)
+- When adding a third copy of a pattern in a package (e.g., a third source lookup, watch mapper, or test index chain), extract a shared helper in the same PR
+- Do not leave issue numbers (`#19`) or milestone labels (`M1`, `M2`) in production comments; describe the current invariant instead
+
+## GitHub Issue Approval
+
+- Before creating any GitHub issue, show the user the exact proposed repository,
+  title, body and any planned labels, assignees or parent/sub-issue links.
+- Stop after showing the draft and wait for explicit user approval before
+  creating it. Showing a draft is not approval.
+- A request to create, split out or track work in an issue authorizes drafting
+  only; it does not waive this review step.
+- This applies to every creation route, including tools, CLI commands and
+  delegated agents. Material changes to an approved draft require fresh approval.
 
 ## PR and Issue Descriptions
 
@@ -170,16 +183,15 @@ When modifying controllers or adding new ones:
 - CEL validation rules (x-kubernetes-validations) are enforced at admission time
 - Don't duplicate apiserver validation in the controller
 
-**Logging:**
-- Use `log.V(1).Info("reconciling {resource}", "name", req.Name, "namespace", req.Namespace)` at the start (debug level)
-- Use `log.Error(err, "...")` only for actual failures
-- Include resource identifiers (name, namespace) in log messages
+## Observability
 
-**Status conditions:**
-- Use `meta.SetStatusCondition` with a `metav1.Condition` literal; leave `LastTransitionTime` unset
-- Use the condition type and reason constants the resource's API package declares
-- Always include a human-readable message
-- Set `observedGeneration` to `resource.Generation`
+Metrics, logs, and status conditions follow the conventions in
+[docs/observability-conventions.md](docs/observability-conventions.md): every
+failure gets at least one signal (a condition for the user, a metric for the
+operator, a log for the engineer), metric labels stay bounded, logs never leak
+Secret values, and status conditions carry stable reasons and an honest
+`observedGeneration`. See [docs/observability.md](docs/observability.md) for the
+signals available today and how to access them.
 
 ## Project Conventions
 

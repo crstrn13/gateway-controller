@@ -45,9 +45,14 @@ spec:
 | `service.type` | string | `"ClusterIP"` | One of `ClusterIP`, `NodePort`, `LoadBalancer`. Ports derive from listeners. |
 | `secretEnv` | list | — | Projects Secret keys as environment variables (see [Secret references](#secret-references)). |
 | `filterChains` | list | — | Map keyed by unique `name`. |
+| `clusters` | list | — | Map keyed by unique `name`. See [Clusters](#clusters). |
 | `listeners` | list | — | **Required**, at least one item. Map keyed by unique `name`. |
-| `admin` | object | — | Admin interface; `address` is **required** when `admin` is set (e.g. `"127.0.0.1:19901"`). |
+| `admin` | object | — | Admin listeners: `address` binds the management API (`/api/*`), `metricsAddress` binds `/healthy`, `/ready` and `/metrics`. At least one is **required** when `admin` is set (CEL). See [Admin and insecure options](#admin-and-insecure-options). |
 | `insecureOptions` | object | — | See [Admin and insecure options](#admin-and-insecure-options). |
+| `runtime.logging` | object | — | Process log destination and buffering: `output` (one of `stdout`, `stderr` — writing to a file is deliberately not supported in containers) and `nonBlocking` (bool; explicit `false` is honored). |
+| `runtime.logOverrides` | list | — | Map keyed by unique `module` (max 64 entries, identifiers separated by `::`). Per-module log levels on top of the base level (`RUST_LOG`, default `info`); `level` is one of `error`, `warn`, `info`, `debug`, `trace`. |
+| `metrics.filterDuration` | bool | `false` | Enables the `praxis_filter_duration_seconds` per-filter timing summary, labeled by `filter`, `phase` and `stream`. |
+| `telemetry` | object | — | OTLP span export: `serviceName`, `otlpEndpoint`, `samplingRatePpm` (integer parts per million, 0–1000000 inclusive, where 1000000 samples every new root; a sampled inbound parent is always honored). Requires a runtime image built with the `otel` feature. Use a nonblank service name and an HTTP(S) endpoint without userinfo, query or fragment. Use HTTPS and `secretEnv` for credentials. |
 
 #### Proxy `metadata.name`
 
@@ -137,6 +142,44 @@ and `selectedUpstream` (metadata published by an earlier load balancer:
 Response match fields: `status` (any of the listed HTTP status codes,
 100–599), `headers`, `headersPresent`.
 
+### Clusters
+
+`clusters` declares named upstream clusters, rendered as the top-level
+`clusters:` list of the Praxis configuration. Filters reference them by name,
+for example `openai_responses_compact` `cluster`, `http_callout`
+`target.cluster` or MCP broker `servers[].cluster`. An inline `load_balancer`
+cluster with the same name may omit `endpoints` to use this cluster's.
+
+```yaml
+clusters:
+  - name: summarizer
+    endpoints:
+      - address: vllm.models.svc.cluster.local:8000
+    http:
+      applicationProtocol: openai_chat_completions
+    readTimeoutMs: 300000
+    trustedPrivateEndpoints: ["vllm.models.svc.cluster.local"]
+    config:
+      load_balancer_strategy: least_connections
+```
+
+| Field | Type | Default | Constraints |
+|---|---|---|---|
+| `name` | string | — | **Required**, unique within the proxy. ASCII letters, digits, `_` and `-`. |
+| `endpoints` | list | — | **Required**, at least one item. Map keyed by unique `address` (`host:port`; the port is required). Optional `weight` (1-1000), `metadata`, `priority` (>= 0) and `zone`. |
+| `http.authority` | object | — | Upstream `Host` header: exactly one of `value` (fixed `host[:port]`) or `from: endpoint` (CEL). |
+| `http.applicationProtocol` / `http.applicationProvider` | string | — | Opaque identifiers: up to 64 lowercase letters, digits, `.`, `_`, `-`, starting and ending with a letter or digit. |
+| `http.inputModalities` | list | — | Any of `text`, `image`. |
+| `http.version` | string | `h1` (Praxis) | One of `h1`, `h2`, `auto`. |
+| `http.basePath` | string | — | Absolute path, at most 1024 characters, prepended to the upstream request path. |
+| `tls` | object | — | Presence enables upstream TLS, even when empty. Optional `sni` and `verify` (default `true` in Praxis). |
+| `connectionTimeoutMs`, `totalConnectionTimeoutMs`, `idleTimeoutMs`, `readTimeoutMs`, `writeTimeoutMs` | integer | — | 1-3600000. `connectionTimeoutMs` may not exceed `totalConnectionTimeoutMs` (CEL). |
+| `maxConnections` | integer | — | 1-1000000. Maximum concurrent in-flight requests. |
+| `trustedPrivateEndpoints` | list | — | Endpoint hosts allowed to resolve to private addresses. |
+| `config` | object | — | Other Praxis cluster configuration (`load_balancer_strategy`, `health_check`, `retry_policy`, `slow_start`), flattened beside the typed fields in the native config. May not set keys rendered from typed fields (`name`, `endpoints`, `http`, `tls`, the timeouts, `max_connections`, `trusted_private_endpoints`) or contain `praxis://files` URIs (controller validation at render time). Praxis validates these fields when it loads the configuration. |
+
+Cluster changes hot reload; they do not roll out new pods.
+
 ### Secret references
 
 Secrets are always referenced from the Proxy's **own namespace** — the schema
@@ -156,11 +199,24 @@ status, logs, or the rendered configuration. See
 
 ### Admin and insecure options
 
-`admin.address` binds the Praxis admin interface. The admin interface
+`admin.address` binds the Praxis management API. The admin interface
 performs **no authentication**, so the controller rejects a non-loopback bind
 unless `insecureOptions.allowPublicAdmin: true` is set (controller
 validation). Loopback means `127.0.0.0/8`, `::1`, and IPv4-mapped loopback
 addresses — the same rule the runtime enforces.
+
+`admin.metricsAddress` binds the health and metrics listener: `/healthy`,
+`/ready` and `/metrics`. It is an independent listener — at least one of the
+two addresses must be set (CEL), either may be configured without the other,
+and setting `metricsAddress` does not expose the management API. It has no
+loopback restriction. Bind `0.0.0.0` on IPv4 or `[::]` on IPv6 for pod
+scraping. The controller names the container port `metrics` for a compatible
+wildcard bind, adding a suffix if a listener already uses that name.
+Restrict access with network controls. Like the management API, it performs no
+authentication.
+
+The native `admin.readiness` and `admin.verbose` settings are not exposed by
+this API.
 
 `insecureOptions` relaxes safety defaults in the Praxis runtime:
 `allowPrivateEndpoints` (route to RFC 1918 addresses), `allowPrivateUpstreams`
@@ -254,9 +310,15 @@ condition says why it is not converging:
   (`ValidationError`).
 - A non-loopback `admin.address` without `allowPublicAdmin`
   (`ValidationError`).
+- An invalid admin socket address, or an overlap between either admin
+  listener and another listener (`ValidationError`). Use IPv4 literals or
+  bracketed IPv6 literals. Metrics requires a port from 1 to 65535. The
+  management address also accepts port 0 for dynamic allocation.
 - A referenced Policy that does not exist (`ConfigRenderError`).
 - An inline filter `config` setting a controller-reserved key
   (`ConfigRenderError`).
+- A cluster `config` setting a key rendered from a typed cluster field, or
+  containing a `praxis://files` URI (`ConfigRenderError`).
 - A referenced Secret that is missing or lacks a key (`UnresolvedRefs`, with
   a 30-second retry poll).
 - A declared file source that is missing or lacks an explicitly-requested
@@ -298,7 +360,7 @@ The controller owns and manages, per Proxy, all in the Proxy's namespace:
 
 | Resource | Name | Notes |
 |---|---|---|
-| ConfigMap | `{proxy}-config-{layout-key}` | Key `config.yaml` — the rendered native configuration. Mounted read-only at `/etc/praxis/config`. The layout key covers file projections, Policy document filenames, ServiceAccount name and token projection declarations. A changed key publishes under a new name and rolls the Deployment; the previous layout's ConfigMap is retained until rollout convergence. |
+| ConfigMap | `{proxy}-config-{layout-key}` | Key `config.yaml` — the rendered native configuration. Mounted read-only at `/etc/praxis/config`. The layout key covers file projections, Policy document filenames, ServiceAccount name, token projection declarations, the metrics bind and the collector endpoint. A changed key publishes under a new name and rolls the Deployment; the previous layout's ConfigMap is retained until rollout convergence. |
 | ConfigMap | `{proxy}-policies-{layout-key}` (when Policies are referenced) | The rendered document of every referenced Policy, one key per document (`{namespace}_{name}.yaml`; chain-prefixed for file-referencing policies). Whole-mounted read-only at `/etc/praxis/policies`, where the rendered policy filter's `config_path` points. It uses the same layout key as the main configuration. Document-only edits preserving paths and mounts update in place without a rollout; the consumer must reload them. |
 | Deployment | `{proxy}` | One `praxis` container running `praxis --config /etc/praxis/config/config.yaml`. Pod template annotation `praxis.io/startup-revision` changes only for restart-requiring settings. |
 | Service | `{proxy}` | One port per listener (port name = listener name, `targetPort` by name). |

@@ -22,7 +22,7 @@ condition limit (`truncateToRuneBoundary`, `maxConditionMessageLen`).
 ## Proxy status
 
 A Proxy's status is written by exactly one controller (the proxy controller).
-All four condition types are set on it.
+The four general condition types are set on it. `TokenProjectionsApplied` is present when the Proxy requests an explicit ServiceAccount or token projections, and while their removal is pending publication.
 
 ### Condition types
 
@@ -32,11 +32,13 @@ All four condition types are set on it.
 | `ResolvedRefs` | Every referenced object (Policy, Secret) was found with the required keys. |
 | `Programmed` | The rendered configuration and workload were written to the cluster. |
 | `Ready` | The Deployment finished rolling out the startup revision. |
+| `TokenProjectionsApplied` | The owned Deployment template matches the requested identity and additional token projections. |
 
 The intended steady state is `Accepted=True`, `ResolvedRefs=True`,
 `Programmed=True`, `Ready=True`, with `status.observedGeneration` equal to
 `metadata.generation`. A Proxy converges through these conditions in order:
-each stage's failure is reported before the next stage runs.
+publication stages run in order; workload readiness is also observed when a
+publication stage is blocked.
 
 ### Reason vocabulary
 
@@ -46,19 +48,28 @@ Every reason the proxy controller writes, and what it claims:
 |---|---|---|---|
 | `Accepted` | `True` | `Valid` | The spec passed controller validation and the native configuration rendered. |
 | `Accepted` | `False` | `ValidationError` | The spec failed controller-side validation. All four conditions are set `False` with this reason. |
-| `Accepted` | `False` | `ConfigRenderError` | Rendering the native configuration failed (for example: a referenced Policy does not exist, or an inline filter config sets a controller-reserved key). |
+| `Accepted` | `False` | `ConfigRenderError` | Rendering the native configuration failed (for example: a referenced Policy does not exist, or an inline filter or cluster config sets a controller-reserved key). |
 | `ResolvedRefs` | `True` | `ResolvedRefs` | All references resolved: Policies during rendering; Secrets (TLS certificates, `secretEnv`) and file sources (the Secrets and ConfigMaps behind `praxis://files`) against the cluster. |
-| `ResolvedRefs` | `False` | `ConfigRenderError` | Rendering failed — reported here even when every reference resolves (for example, an inline filter config setting a controller-reserved key). |
+| `ResolvedRefs` | `False` | `ConfigRenderError` | Rendering failed — reported here even when every reference resolves (for example, an inline filter or cluster config setting a controller-reserved key). |
 | `ResolvedRefs` | `False` | `UnresolvedRefs` | A referenced Secret or file source (Secret or ConfigMap behind `praxis://files`) is missing, lacks a required key, or cannot be read (for example, `Forbidden`). The controller requeues every 30 seconds to poll for it. |
 | `ResolvedRefs` | `False` | `ValidationError` | The spec failed validation (set together with the other conditions). |
-| `Programmed` | `True` | `ConfigPublished` | The ConfigMap, Deployment, and Service writes all succeeded. `publishedRevision` was assigned. |
-| `Programmed` | `False` | `ServiceFamilyConflict` | A `bindAddress` change conflicts with the IP families the existing Service retains; the change is rejected before anything is published. |
+| `Programmed` | `True` | `ConfigPublished` | The configuration, any policy documents, the Deployment and the Service were all published. `publishedRevision` was assigned. |
+| `Programmed` | `False` | `ConfigMapPublicationFailed` | The controller failed to publish the configuration ConfigMap and will retry. |
+| `Programmed` | `False` | `PolicyDocumentsPublicationFailed` | The controller failed to publish the policy documents ConfigMap and will retry. |
+| `Programmed` | `False` | `DeploymentPublicationFailed` | The controller failed to publish the Deployment and will retry. |
+| `Programmed` | `False` | `ServicePublicationFailed` | The controller failed to publish the Service and will retry. |
+| `Programmed` | `False` | `ServiceFamilyConflict` | A `bindAddress` change conflicts with the IP families the Service controlled by this Proxy retains; the change is rejected before anything is published. Services not controlled by this Proxy produce an ownership conflict error instead. |
 | `Programmed` | `False` | `ConfigMapSizeLimitExceeded` | The rendered native configuration or the collected policy documents exceed the ConfigMap admission limit; the publication is rejected before any child is written, so the previously published configuration and its `publishedRevision` are retained. |
 | `Programmed` | `False` | `ValidationError` | The spec failed validation (set together with the other conditions). |
-| `Ready` | `True` | `DeploymentReady` | The Deployment rolled out the startup revision: replicas, updated replicas, and ready replicas all equal the desired count. |
+| `Ready` | `True` | `DeploymentReady` | The Deployment rolled out the startup revision, including the declared token volumes and mounts: replicas, updated replicas, and ready replicas all equal the desired count. |
 | `Ready` | `False` | `NoReadyReplicas` | The Deployment is missing, or zero of the desired replicas are ready. |
-| `Ready` | `False` | `RollingOut` | A rollout is in progress: some replicas are updated/ready but the rollout is not complete. |
+| `Ready` | `False` | `RollingOut` | The Deployment has not reached the requested startup settings and replica readiness. A rollout may be in progress, or publication may be blocked before the requested workload changes can be applied. |
 | `Ready` | `False` | `ValidationError` | The spec failed validation (set together with the other conditions). |
+| `TokenProjectionsApplied` | `True` | `Applied` | The stored owned Deployment template matches the requested identity and managed token inventory. |
+| `TokenProjectionsApplied` | `False` | `DeploymentNotFound` | No Deployment owned by this Proxy was found. |
+| `TokenProjectionsApplied` | `False` | `NotApplied` | The owned Deployment template does not match the request. |
+| `TokenProjectionsApplied` | `False` | `ApplyFailed` | A Deployment write failed. |
+| `TokenProjectionsApplied` | `Unknown` | `ReadFailed` | The Deployment template could not be read. |
 
 ### What each failure path writes
 
@@ -74,10 +85,11 @@ until the next reconcile. Read the conditions together.
 | Path | Conditions written | Other conditions |
 |---|---|---|
 | Spec invalid (`ValidationError`) | All four set `False` | — |
-| Render failed (`ConfigRenderError`) | `Accepted=False`, `ResolvedRefs=False` | `Programmed`, `Ready` retain previous values |
-| Unresolved Secret (`UnresolvedRefs`) | `ResolvedRefs=False` | `Accepted=True` (set for this generation before the check); `Programmed`, `Ready` retain previous values |
-| Oversized output (`ConfigMapSizeLimitExceeded`) | `Programmed=False` | `Accepted=True`, `ResolvedRefs=True` from this generation; `Ready` retains previous value. `desiredRevision` records the rejected render; `publishedRevision` is retained. |
-| Family conflict (`ServiceFamilyConflict`) | `Programmed=False` | `Accepted=True`, `ResolvedRefs=True` from this generation; `Ready` retains previous value |
+| Render failed (`ConfigRenderError`) | `Accepted=False`, `ResolvedRefs=False`; `Ready` refreshed | `Programmed` retains its previous value |
+| Unresolved Secret (`UnresolvedRefs`) | `ResolvedRefs=False`; `Ready` refreshed | `Accepted=True` (set for this generation before the check); `Programmed` retains its previous value |
+| Oversized output (`ConfigMapSizeLimitExceeded`) | `Programmed=False`; `Ready` refreshed | `Accepted=True`, `ResolvedRefs=True` from this generation. `desiredRevision` records the rejected render; `publishedRevision` is retained. |
+| Family conflict (`ServiceFamilyConflict`) | `Programmed=False`; `Ready` refreshed | `Accepted=True`, `ResolvedRefs=True` from this generation |
+| Child write failed | `Programmed=False`, `Ready` refreshed | `desiredRevision` records the attempt. `publishedRevision` retains the last successful revision or stays empty if none succeeded. |
 | Success | All four recomputed | — |
 
 On the validation, render, unresolved-reference, oversized-output, and
@@ -85,26 +97,96 @@ family-conflict paths the reconcile does **not** requeue on error: the status
 is the report, and the next reconcile comes from the next spec change, the
 Policy event path (creating, editing, or deleting a referenced Policy
 enqueues every referencing proxy), or, for unresolved references, the
-30-second poll. Unexpected errors (API failures) are returned to the
-workqueue and retried with backoff.
+30-second poll. Owned Deployment updates also trigger a reconcile. Unexpected
+errors (API failures) are returned to the workqueue and retried with backoff.
+
+On blocked publication paths the controller also attempts to refresh
+`servingReplicas` and `Ready` from the owned Deployment. An invalid spec keeps
+`Ready=False/ValidationError`; an unavailable workload read leaves the last
+observation in place and is retried. These observations do not advance
+`publishedRevision` or mark the configuration programmed.
+
+On render, blocking-reference, oversized-output, family-conflict and child
+write failures, the refreshed `Ready` message identifies the condition and
+reason blocking publication for the current generation. It also reports
+replica counts when available. A ready workload does not confirm that the
+latest filter configuration is active. When the workload is not ready, the message directs
+the user to resolve the publication failure before further workload changes
+can be applied; `RollingOut` alone does not establish that a rollout has
+started. Failure conditions from older generations and non-blocking token
+reference diagnostics do not add this context to the current observation.
+
+For an incomplete rollout, `Ready` reports "Deployment progress deadline
+exceeded" when the Deployment has observed its current generation and reports
+`Progressing=False/ProgressDeadlineExceeded`. The reason remains `RollingOut`
+or `NoReadyReplicas`, according to the number of ready replicas. An older
+Deployment observation does not add this diagnostic, and a completed rollout
+reports `Ready=True/DeploymentReady`.
+
+For example, adding a missing Policy reference without changing startup
+settings sets `Accepted=False` and `ResolvedRefs=False` with reason
+`ConfigRenderError` at the current generation. `Programmed=True/ConfigPublished`
+retains the previously published generation, while `Ready=True/DeploymentReady`
+is refreshed at the current generation if the existing workload remains ready.
+Both revision fields stay unchanged because rendering failed before a new
+revision could be computed.
 
 ### Status fields
 
 | Field | Writer | Meaning |
 |---|---|---|
-| `observedGeneration` | proxy controller | The generation this reconcile inspected. Set at the start of every reconcile, on every path. Not redundant with the per-condition `observedGeneration`: the per-condition value is stage-scoped (a condition retained through a later stage's failure carries the generation it was computed for), while the top-level value reports the generation the reconcile started from. |
+| `observedGeneration` | proxy controller | The generation inspected by the last reconcile that persisted this field. Set in memory at the start of reconciliation; unexpected errors can leave its previous stored value. Per-condition `observedGeneration` is stage-scoped, so a retained condition may carry an older generation. |
 | `desiredRevision` | proxy controller | A 12-hex-character digest of the rendered main configuration, image, `secretEnv` declarations, ServiceAccount name, and canonical token projection plan. Computed once rendering and reference resolution succeed, **before** children are written: it records intent. |
 | `publishedRevision` | proxy controller | The digest assigned only after the ConfigMap, Deployment, and Service writes all succeeded. Records completed publishes, never partial ones. `desiredRevision` differing from `publishedRevision` is the publication-drift signal: the spec rendered, but the publish has not completed. |
 | `servingReplicas` | proxy controller | Ready replicas reported by the Deployment (`0` when the Deployment is missing). Kept alongside the `Ready` condition deliberately: `Ready` is the boolean gate whose message is human-oriented, while `servingReplicas` is the numeric signal automation can read without parsing condition messages. |
+| `serviceAccountTokens` | proxy controller | One entry per current token declaration, sorted by name, describing references in inline filters and referenced Policies. New inventories are limited to 64 declarations. |
+
+Inventories admitted before this limit may exceed 64. They remain readable and
+receive complete status; reduce them to 64 or fewer when changing the inventory.
+
+Each token status has `name`, `referenceStatus`, `observedGeneration`, and an
+optional `referenceCount`. `Referenced` means at least one typed file alias
+names the token. `Unreferenced` means all inline and Policy declarations were
+inspected and none name it. `Unknown` means inspection was incomplete and no
+reference was found. The count is present only when inspection is complete,
+including an explicit zero for `Unreferenced`. It counts aliases per filter
+entry, including unused aliases and repeated Policy entries; repeated URI uses
+in configuration do not increase it. A Policy edit can change this status
+without changing the Proxy generation. It does not detect hardcoded paths or
+prove runtime use.
+
+`TokenProjectionsApplied` observes the stored Pod template, independently of
+`Ready` and `Programmed`. It does not attest to automatic Kubernetes token
+mounts, issuance, consumption, rotation, revocation, or replacement of old Pods.
+The condition remains while withdrawal is pending and is removed after a
+successful publication with neither an explicit identity nor managed tokens.
+If the controller cannot establish that the Proxy snapshot is current, it
+leaves the previous status in place and retries.
 
 These are values on the reconcile path: each is set in memory when its stage
 runs, and the stored status carries it only once that path's status patch
 succeeds — a failed or conflicted patch leaves the previously stored values
 in place.
 
-A child-resource write error returns before the status patch, so stored
-`desiredRevision` can also retain its previous value even after some resources
-have changed. Equality of the two revision fields does not prove that the latest
+For example, if revision A was published and the Deployment write for
+revision B fails, the first failed attempt sets
+`Programmed=False/DeploymentPublicationFailed` at the current generation.
+`desiredRevision` is B and `publishedRevision` stays at A. Earlier writes in
+the same attempt may already have changed resources. The controller retries
+with backoff. A successful retry sets `Programmed=True/ConfigPublished` and
+advances `publishedRevision` to B.
+
+Each failed write increments `gateway_controller_publication_failures_total`
+for its stage. The gauge `gateway_controller_publication_failed_proxies`
+counts that Proxy once until publication succeeds or the Proxy is deleted.
+A reconcile blocked before publication leaves the count unchanged for that
+Proxy. The gauge tracks child writes even if the status patch fails. On the
+first observation after a restart, the controller uses the stored `Programmed`
+reason if it cannot attempt publication. The count can be stale if a status
+patch failed or a later check replaced the failure reason, for example with
+`ServiceFamilyConflict`. The next publication attempt corrects the count.
+
+Equality of the two revision fields alone cannot prove that the latest
 spec was published. The publication ordering and status patch are in
 [`ProxyReconciler.reconcile`](../pkg/controller/praxis/proxy_controller.go).
 

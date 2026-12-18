@@ -38,6 +38,11 @@ import (
 )
 
 const (
+	reasonConfigMapPublicationFailed       = "ConfigMapPublicationFailed"
+	reasonPolicyDocumentsPublicationFailed = "PolicyDocumentsPublicationFailed"
+	reasonDeploymentPublicationFailed      = "DeploymentPublicationFailed"
+	reasonServicePublicationFailed         = "ServicePublicationFailed"
+
 	containerName                 = "praxis"
 	defaultTerminationGracePeriod = int64(30)
 	// volumeDefaultMode mirrors the mode the API server defaults
@@ -109,7 +114,7 @@ func (r *ProxyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	return result, err
 }
 
-func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, reconcileOutcome, error) {
+func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ctrl.Result, _ reconcileOutcome, resultErr error) {
 	logger := log.FromContext(ctx)
 
 	var proxy praxisv1alpha1.Proxy
@@ -119,26 +124,32 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		}
 		return ctrl.Result{}, "", err
 	}
-	patch := client.MergeFrom(proxy.DeepCopy())
+	publication := priorPublicationFailure(&proxy)
+	defer func() {
+		r.recorder().observePublication(req.NamespacedName, proxy.UID, publication)
+	}()
+	observation := reconcileStatusObservation{}
+	defer func() {
+		resultErr = errors.Join(resultErr, r.refreshReconcileStatus(ctx, &proxy, observation))
+	}()
+	// Include discovered inventory in the eventual status patch without making
+	// diagnostic persistence a prerequisite for publication.
+	patch := client.MergeFromWithOptions(proxy.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	reader, failure, skip, err := r.prepareTokenReferences(ctx, &proxy)
+	observation.projectionFailure, observation.skip = failure, skip
+	if err != nil {
+		if !skip {
+			err = errors.Join(err, r.Status().Patch(ctx, &proxy, patch))
+		}
+		return ctrl.Result{}, "", err
+	}
 
 	logger.V(1).Info("reconciling proxy", "name", req.Name, "namespace", req.Namespace)
 
 	proxy.Status.ObservedGeneration = proxy.Generation
 
 	if validationErrs := validateProxySpec(&proxy.Spec); len(validationErrs) > 0 {
-		message := joinValidationErrors(validationErrs)
-		for _, conditionType := range []string{
-			praxisv1alpha1.ConditionTypeAccepted, praxisv1alpha1.ConditionTypeResolvedRefs,
-			praxisv1alpha1.ConditionTypeProgrammed, praxisv1alpha1.ConditionTypeReady,
-		} {
-			apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
-				Type:               conditionType,
-				Status:             metav1.ConditionFalse,
-				Reason:             "ValidationError",
-				Message:            message,
-				ObservedGeneration: proxy.Generation,
-			})
-		}
+		setProxyValidationConditions(&proxy, joinValidationErrors(validationErrs))
 		if err := r.Status().Patch(ctx, &proxy, patch); err != nil {
 			return ctrl.Result{}, "", err
 		}
@@ -162,7 +173,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		return ctrl.Result{}, "", fmt.Errorf("read cluster primary IP family: %w", err)
 	}
 
-	rendered, err := renderProxyConfig(ctx, r.Client, &proxy.Spec, proxy.Namespace, primary)
+	rendered, err := renderProxyConfig(ctx, reader, &proxy.Spec, proxy.Namespace, primary)
 	if err != nil {
 		// Render errors quote spec content (filter names, referenced
 		// documents), which validation does not length-bound, so the
@@ -186,6 +197,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		if patchErr := r.Status().Patch(ctx, &proxy, patch); patchErr != nil {
 			return ctrl.Result{}, "", patchErr
 		}
+		observation.blockedCondition = praxisv1alpha1.ConditionTypeAccepted
 		return ctrl.Result{}, outcomeRenderError, nil
 	}
 
@@ -213,6 +225,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		if patchErr := r.Status().Patch(ctx, &proxy, patch); patchErr != nil {
 			return ctrl.Result{}, "", patchErr
 		}
+		observation.blockedCondition = praxisv1alpha1.ConditionTypeResolvedRefs
 		return ctrl.Result{RequeueAfter: unresolvedRefRequeueInterval}, outcomeUnresolvedRefs, nil
 	}
 
@@ -232,6 +245,9 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	// pair, preserving the running configuration and its PublishedRevision.
 	if err := validateConfigMapSizes(configData, rendered.PolicyDocuments); err != nil {
 		outcome, patchErr := r.reportConfigMapSizeFailure(ctx, &proxy, patch, err.Error())
+		if patchErr == nil {
+			observation.blockedCondition = praxisv1alpha1.ConditionTypeProgrammed
+		}
 		return ctrl.Result{}, outcome, patchErr
 	}
 
@@ -256,6 +272,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		if patchErr := r.Status().Patch(ctx, &proxy, patch); patchErr != nil {
 			return ctrl.Result{}, "", patchErr
 		}
+		observation.blockedCondition = praxisv1alpha1.ConditionTypeProgrammed
 		return ctrl.Result{}, outcomeServiceFamilyConflict, nil
 	}
 
@@ -267,16 +284,33 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	// mounted. The layout covers file projections and the generated policy
 	// document names: changing a config_path must publish a fresh pair so it
 	// cannot race independent ConfigMap volume updates in running pods.
-	layoutKey, err := mountLayoutKey(rendered.Projections, slices.Collect(maps.Keys(rendered.PolicyDocuments)),
-		proxy.Spec.ServiceAccountName, rendered.TokenProjections)
+	layoutKey, err := publicationLayoutKey(rendered, &proxy.Spec)
 	if err != nil {
 		return ctrl.Result{}, "", err
 	}
 	cmName := configMapName(&proxy, layoutKey)
 
+	// Earlier writes may have succeeded. Report the failed stage without
+	// exposing API error details or advancing the last published revision.
+	publicationFailed := func(stage publicationStage, reason string, cause error) error {
+		publication = publicationWriteFailed
+		r.recorder().recordPublicationFailure(stage)
+		apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
+			Type:               praxisv1alpha1.ConditionTypeProgrammed,
+			Status:             metav1.ConditionFalse,
+			Reason:             reason,
+			Message:            fmt.Sprintf("Publication failed at stage %s. The controller will retry.", stage),
+			ObservedGeneration: proxy.Generation,
+		})
+		if err := r.Status().Patch(ctx, &proxy, patch); err != nil {
+			return errors.Join(cause, fmt.Errorf("patch publication failure: %w", err))
+		}
+		observation.blockedCondition = praxisv1alpha1.ConditionTypeProgrammed
+		return cause
+	}
+
 	if err := r.reconcileConfigMap(ctx, &proxy, configData, cmName); err != nil {
-		r.recorder().recordPublicationFailure(stageConfigMap)
-		return ctrl.Result{}, "", fmt.Errorf("reconcile configmap: %w", err)
+		return ctrl.Result{}, "", publicationFailed(stageConfigMap, reasonConfigMapPublicationFailed, fmt.Errorf("reconcile configmap: %w", err))
 	}
 
 	// Publish the policy documents the Deployment mounts before it is
@@ -292,8 +326,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	if len(rendered.PolicyDocuments) > 0 {
 		policiesName := policiesConfigMapName(&proxy, layoutKey)
 		if err := r.reconcilePolicyDocuments(ctx, &proxy, policiesName, rendered.PolicyDocuments); err != nil {
-			r.recorder().recordPublicationFailure(stagePolicyDocuments)
-			return ctrl.Result{}, "", fmt.Errorf("reconcile policy documents: %w", err)
+			return ctrl.Result{}, "", publicationFailed(stagePolicyDocuments, reasonPolicyDocumentsPublicationFailed, fmt.Errorf("reconcile policy documents: %w", err))
 		}
 		policyDocsCMName = policiesName
 	}
@@ -303,8 +336,8 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		return ctrl.Result{}, "", err
 	}
 	if err := r.reconcileDeployment(ctx, &proxy, startupRevision, cmName, rendered.Projections, policyDocsCMName, primary, rendered.TokenProjections); err != nil {
-		r.recorder().recordPublicationFailure(stageDeployment)
-		return ctrl.Result{}, "", fmt.Errorf("reconcile deployment: %w", err)
+		observation.projectionFailure = praxisv1alpha1.TokenProjectionsReasonApplyFailed
+		return ctrl.Result{}, "", publicationFailed(stageDeployment, reasonDeploymentPublicationFailed, fmt.Errorf("reconcile deployment: %w", err))
 	}
 
 	// A mount-layout change publishes a new ConfigMap name without
@@ -317,30 +350,15 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	}
 
 	if err := r.reconcileService(ctx, &proxy); err != nil {
-		r.recorder().recordPublicationFailure(stageService)
-		return ctrl.Result{}, "", fmt.Errorf("reconcile service: %w", err)
+		return ctrl.Result{}, "", publicationFailed(stageService, reasonServicePublicationFailed, fmt.Errorf("reconcile service: %w", err))
 	}
+	observation.published = true
+	publication = publicationSucceeded
 
-	// PublishedRevision is assigned only after both the Deployment and
-	// Service writes have succeeded — the error returns above skip this
-	// assignment — so it records completed publishes, never partial
-	// ones. DesiredRevision, set before the writes, records intent.
-	proxy.Status.PublishedRevision = revision
-	apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
-		Type:               praxisv1alpha1.ConditionTypeProgrammed,
-		Status:             metav1.ConditionTrue,
-		Reason:             "ConfigPublished",
-		Message:            "Configuration published to ConfigMap, Deployment, and Service",
-		ObservedGeneration: proxy.Generation,
-	})
-
-	if err := r.updateReadyStatus(ctx, &proxy); err != nil {
+	if err := r.completePublication(ctx, &proxy, patch); err != nil {
 		return ctrl.Result{}, "", err
 	}
-
-	if err := r.Status().Patch(ctx, &proxy, patch); err != nil {
-		return ctrl.Result{}, "", err
-	}
+	observation.readyPersisted = true
 
 	// ProgrammedBy bookkeeping follows the proxy's own status: the
 	// publication it records is already persisted, so a failure here
@@ -351,6 +369,56 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 
 	result, outcome := publicationResult(rendered.MissingTokenProjections.Total > 0, pendingPrune)
 	return result, outcome, nil
+}
+
+func priorPublicationFailure(proxy *praxisv1alpha1.Proxy) publicationOutcome {
+	programmed := apimeta.FindStatusCondition(proxy.Status.Conditions, praxisv1alpha1.ConditionTypeProgrammed)
+	if programmed == nil || programmed.Status != metav1.ConditionFalse {
+		return publicationNotAttempted
+	}
+	switch programmed.Reason {
+	case reasonConfigMapPublicationFailed, reasonPolicyDocumentsPublicationFailed,
+		reasonDeploymentPublicationFailed, reasonServicePublicationFailed:
+		return publicationStoredFailure
+	default:
+		return publicationNotAttempted
+	}
+}
+
+// completePublication assigns PublishedRevision only after all child writes,
+// including the Deployment and Service, have succeeded. A partial publication
+// leaves PublishedRevision at the last successful revision. DesiredRevision,
+// set before the writes, records intent.
+func (r *ProxyReconciler) completePublication(ctx context.Context, proxy *praxisv1alpha1.Proxy, patch client.Patch) error {
+	proxy.Status.PublishedRevision = proxy.Status.DesiredRevision
+	apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
+		Type:               praxisv1alpha1.ConditionTypeProgrammed,
+		Status:             metav1.ConditionTrue,
+		Reason:             "ConfigPublished",
+		Message:            "Configuration published to ConfigMap, Deployment, and Service",
+		ObservedGeneration: proxy.Generation,
+	})
+	if err := r.updateReadyStatus(ctx, proxy); err != nil {
+		return err
+	}
+	// Even an unchanged cached success must check the resource version.
+	// An earlier attempt may have persisted a failure since that read.
+	return r.Status().Patch(ctx, proxy, patch)
+}
+
+func setProxyValidationConditions(proxy *praxisv1alpha1.Proxy, message string) {
+	for _, conditionType := range []string{
+		praxisv1alpha1.ConditionTypeAccepted, praxisv1alpha1.ConditionTypeResolvedRefs,
+		praxisv1alpha1.ConditionTypeProgrammed, praxisv1alpha1.ConditionTypeReady,
+	} {
+		apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
+			Type:               conditionType,
+			Status:             metav1.ConditionFalse,
+			Reason:             "ValidationError",
+			Message:            message,
+			ObservedGeneration: proxy.Generation,
+		})
+	}
 }
 
 func publicationResult(missingTokens, pendingPrune bool) (ctrl.Result, reconcileOutcome) {
@@ -568,10 +636,7 @@ func (r *ProxyReconciler) resolveReferences(ctx context.Context, proxy *praxisv1
 	}
 	// File projections resolve against same-namespace Secrets/ConfigMaps.
 	// Both are read uncached via APIReader, like the TLS and SecretEnv
-	// Secrets above: the only Secret informer is metadata-only and holds no
-	// Data, and the ConfigMap informer cache is scoped to
-	// managed-by=gateway-controller, so a cached read would miss
-	// unlabeled user-owned ConfigMap sources. Every key a
+	// Secrets above: both source informers retain metadata only. Every key a
 	// reference explicitly requested (proj.RequiredKeys) must be present, even
 	// when the whole source is mounted — a sibling reference may mount the
 	// whole source while another names a specific key, and that key is still
@@ -638,9 +703,31 @@ func (r *ProxyReconciler) resolveReferences(ctx context.Context, proxy *praxisv1
 	return unresolved
 }
 
+// An old pod restarting during a rollout still has its original probe and
+// Secret references. Keep its config paired with them when a metrics bind
+// moves the readiness port or the collector destination changes.
+func publicationLayoutKey(rendered *renderedConfig, spec *praxisv1alpha1.ProxySpec) (string, error) {
+	layout, err := mountLayoutKey(rendered.Projections, slices.Collect(maps.Keys(rendered.PolicyDocuments)),
+		spec.ServiceAccountName, rendered.TokenProjections)
+	if err != nil {
+		return "", err
+	}
+	var metricsAddress, endpoint string
+	if spec.Admin != nil {
+		metricsAddress = spec.Admin.MetricsAddress
+	}
+	if spec.Telemetry != nil {
+		endpoint = spec.Telemetry.OTLPEndpoint
+	}
+	if metricsAddress == "" && endpoint == "" {
+		return layout, nil
+	}
+	return computeRevision(layout, metricsAddress, endpoint)
+}
+
 // configMapName returns the name the config ConfigMap publishes under.
-// layoutKey is the mount-layout key mountLayoutKey derives from the proxy's
-// planned file projections, policy documents, identity and token projections.
+// layoutKey is the key publicationLayoutKey derives from the proxy's
+// mounts, identity, metrics bind and collector endpoint.
 // A layout change selects a fresh ConfigMap for the new Deployment template.
 func configMapName(proxy *praxisv1alpha1.Proxy, layoutKey string) string {
 	return proxy.Name + "-config-" + layoutKey
@@ -679,7 +766,7 @@ func (r *ProxyReconciler) reconcileConfigMap(ctx context.Context, proxy *praxisv
 			Namespace: proxy.Namespace,
 		},
 	}
-	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, desired, func() error {
+	_, err := controllerutil.CreateOrUpdate(ctx, uncachedGetClient{Client: r.Client, reader: r.APIReader}, desired, func() error {
 		if err := ensureControlledBy(desired, proxy, schema.GroupResource{Group: "", Resource: "configmaps"}); err != nil {
 			return err
 		}
@@ -734,7 +821,7 @@ func (r *ProxyReconciler) reconcilePolicyDocuments(ctx context.Context, proxy *p
 			Namespace: proxy.Namespace,
 		},
 	}
-	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, desired, func() error {
+	_, err := controllerutil.CreateOrUpdate(ctx, uncachedGetClient{Client: r.Client, reader: r.APIReader}, desired, func() error {
 		if err := ensureControlledBy(desired, proxy, schema.GroupResource{Group: "", Resource: "configmaps"}); err != nil {
 			return err
 		}
@@ -815,7 +902,10 @@ func deploymentRolledOut(dep *appsv1.Deployment) bool {
 // every orphan regardless of age, and across proxy renames — is
 // deferred to a later milestone.
 func (r *ProxyReconciler) pruneOrphanConfigMaps(ctx context.Context, proxy *praxisv1alpha1.Proxy, keepNames ...string) (bool, error) {
-	var configMaps corev1.ConfigMapList
+	// The ownership watch already maintains this metadata informer. A typed
+	// list would create a second informer retaining complete ConfigMap data.
+	configMaps := metav1.PartialObjectMetadataList{}
+	configMaps.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("ConfigMapList"))
 	if err := r.List(ctx, &configMaps, client.InNamespace(proxy.Namespace), client.MatchingLabels{managedByLabel: managedByValue}); err != nil {
 		return false, fmt.Errorf("list configmaps: %w", err)
 	}
@@ -842,7 +932,7 @@ func (r *ProxyReconciler) pruneOrphanConfigMaps(ctx context.Context, proxy *prax
 		}
 		return false
 	}
-	var orphans []corev1.ConfigMap
+	var orphans []metav1.PartialObjectMetadata
 	for _, cm := range configMaps.Items {
 		if keep[cm.Name] {
 			continue
@@ -853,6 +943,7 @@ func (r *ProxyReconciler) pruneOrphanConfigMaps(ctx context.Context, proxy *prax
 		if !metav1.IsControlledBy(&cm, proxy) {
 			continue
 		}
+		cm.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("ConfigMap"))
 		orphans = append(orphans, cm)
 	}
 	if len(orphans) == 0 {
@@ -1084,8 +1175,8 @@ func projectionVolumeName(proj sourceProjection) string {
 }
 
 // buildReadinessProbe gates pod readiness on Praxis actually serving.
-// The runtime has no dedicated health endpoint, so the probe is a TCP
-// connect against a listener the kubelet can reach through the pod IP
+// The metrics and health listener is optional. The probe uses a TCP
+// connection to a listener the kubelet can reach through the pod IP
 // (it dials the pod IP from the node): the first listener bound to a
 // wildcard of the pod network's primary family. Listeners bound to
 // specific addresses such as loopback, or to a wildcard of a family the
@@ -1099,7 +1190,7 @@ func buildReadinessProbe(proxy *praxisv1alpha1.Proxy, primary corev1.IPFamily) *
 	if len(proxy.Spec.Listeners) == 0 {
 		return nil
 	}
-	portName := readinessListenerName(&proxy.Spec)
+	portName := listenerPortName(&proxy.Spec, readinessListenerBase)
 	if reachable := podIPListener(&proxy.Spec, primary); reachable != nil {
 		portName = reachable.Name
 	}
@@ -1133,12 +1224,25 @@ func buildContainerPorts(proxy *praxisv1alpha1.Proxy, primary corev1.IPFamily) [
 			Protocol:      corev1.ProtocolTCP,
 		})
 	}
+	// The metrics listener is scrape-relevant only when pod-network
+	// consumers can reach it: a loopback bind answers nothing through the
+	// pod IP. The named port gives scrapers and future NetworkPolicies a
+	// stable reference that survives renumbering.
+	if proxy.Spec.Admin != nil && proxy.Spec.Admin.MetricsAddress != "" {
+		if parsed, err := parseAdminAddress(proxy.Spec.Admin.MetricsAddress); err == nil && podIPWildcard(parsed.Addr().AsSlice(), primary) {
+			ports = append(ports, corev1.ContainerPort{
+				Name:          listenerPortName(&proxy.Spec, metricsPortBase),
+				ContainerPort: int32(parsed.Port()),
+				Protocol:      corev1.ProtocolTCP,
+			})
+		}
+	}
 	// The readiness probe targets the controller-rendered readiness
 	// listener when no spec listener is reachable through the pod IP;
 	// declare its port so the probe's named reference resolves.
 	if podIPListener(&proxy.Spec, primary) == nil {
 		ports = append(ports, corev1.ContainerPort{
-			Name:          readinessListenerName(&proxy.Spec),
+			Name:          listenerPortName(&proxy.Spec, readinessListenerBase),
 			ContainerPort: readinessPort(&proxy.Spec),
 			Protocol:      corev1.ProtocolTCP,
 		})
@@ -1270,8 +1374,12 @@ func serviceIPFamilies(proxy *praxisv1alpha1.Proxy) ([]corev1.IPFamily, corev1.I
 // published while that Service exists; the caller rejects the change
 // before publishing configuration or workloads. A spec that leaves the
 // families for the cluster to choose accepts any allocation, and a
-// Service with no allocated families constrains nothing.
+// Service with no allocated families constrains nothing. Existing Services
+// not controlled by the Proxy are left to reconcileService's ownership guard.
 func retainedFamilyConflict(proxy *praxisv1alpha1.Proxy, svc *corev1.Service) error {
+	if !svc.CreationTimestamp.IsZero() && !metav1.IsControlledBy(svc, proxy) {
+		return nil
+	}
 	if len(svc.Spec.IPFamilies) == 0 {
 		return nil
 	}
@@ -1407,6 +1515,88 @@ func (r *ProxyReconciler) updateReadyStatus(ctx context.Context, proxy *praxisv1
 		if !apierrors.IsNotFound(err) {
 			return fmt.Errorf("get deployment: %w", err)
 		}
+		return setDeploymentReadyStatus(proxy, nil)
+	}
+	return setDeploymentReadyStatus(proxy, &deploy)
+}
+
+type reconcileStatusObservation struct {
+	readyPersisted    bool
+	blockedCondition  string
+	published         bool
+	projectionFailure string
+	skip              bool
+}
+
+func (r *ProxyReconciler) refreshReconcileStatus(ctx context.Context, proxy *praxisv1alpha1.Proxy, observation reconcileStatusObservation) error {
+	if observation.skip {
+		return nil
+	}
+	var readyErr error
+	if !observation.readyPersisted {
+		readyErr = r.refreshBlockedReadyStatus(ctx, proxy, observation.blockedCondition)
+	}
+	tokenErr := r.refreshTokenProjectionStatus(ctx, proxy, observation.published, observation.projectionFailure)
+	return errors.Join(readyErr, tokenErr)
+}
+
+// refreshBlockedReadyStatus observes the workload even when publication stops
+// early. Read the persisted Proxy so this patch preserves the failure status.
+func (r *ProxyReconciler) refreshBlockedReadyStatus(ctx context.Context, reconciled *praxisv1alpha1.Proxy, blockedCondition string) error {
+	var proxy praxisv1alpha1.Proxy
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(reconciled), &proxy); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if proxy.UID != reconciled.UID {
+		return nil
+	}
+	var deploy appsv1.Deployment
+	err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(&proxy), &deploy)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("get deployment for blocked readiness: %w", err)
+	}
+	var observed *appsv1.Deployment
+	if err == nil {
+		if !ownedByProxy(&deploy, &proxy) {
+			return nil
+		}
+		observed = &deploy
+	}
+	err = nil
+	before := proxy.DeepCopy()
+	// Validation owns all four conditions, but the replica count remains an
+	// independent observation even when the spec cannot be rendered.
+	if len(validateProxySpec(&proxy.Spec)) > 0 {
+		proxy.Status.ServingReplicas = 0
+		if observed != nil {
+			proxy.Status.ServingReplicas = observed.Status.ReadyReplicas
+		}
+	} else {
+		err = setDeploymentReadyStatus(&proxy, observed)
+		ready := apimeta.FindStatusCondition(proxy.Status.Conditions, praxisv1alpha1.ConditionTypeReady)
+		// A False condition can describe nonblocking diagnostics. Only the
+		// reconcile path that persisted an actual blocker supplies its type.
+		// Recompute from the base observation so context cannot accumulate or
+		// survive recovery, and do not attribute a prior generation's blocker.
+		blocked := apimeta.FindStatusCondition(proxy.Status.Conditions, blockedCondition)
+		if err == nil && ready != nil && proxy.Generation == reconciled.Generation && blocked != nil && blocked.Status == metav1.ConditionFalse && blocked.ObservedGeneration == proxy.Generation {
+			ready.Message += fmt.Sprintf(". Configuration publication is blocked by %s=False (%s); ", blocked.Type, blocked.Reason)
+			if ready.Status == metav1.ConditionTrue {
+				ready.Message += "the ready workload matches the requested startup settings, which does not confirm the latest filter configuration is active"
+			} else {
+				ready.Message += "resolve the publication failure before further workload changes can be applied"
+			}
+		}
+	}
+	if !apiequality.Semantic.DeepEqual(before.Status, proxy.Status) {
+		patchErr := r.Status().Patch(ctx, &proxy, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+		err = errors.Join(err, patchErr)
+	}
+	return err
+}
+
+func setDeploymentReadyStatus(proxy *praxisv1alpha1.Proxy, deploy *appsv1.Deployment) error {
+	if deploy == nil {
 		proxy.Status.ServingReplicas = 0
 		apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
 			Type:               praxisv1alpha1.ConditionTypeReady,
@@ -1425,6 +1615,13 @@ func (r *ProxyReconciler) updateReadyStatus(ctx context.Context, proxy *praxisv1
 	}
 	startupRevision, err := computeStartupRevision(&proxy.Spec)
 	if err != nil {
+		apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
+			Type:               praxisv1alpha1.ConditionTypeReady,
+			Status:             metav1.ConditionFalse,
+			Reason:             "RollingOut",
+			Message:            "Cannot determine the desired startup revision",
+			ObservedGeneration: proxy.Generation,
+		})
 		return err
 	}
 	rolloutComplete := deploy.Spec.Replicas != nil && *deploy.Spec.Replicas == desired &&
@@ -1432,7 +1629,14 @@ func (r *ProxyReconciler) updateReadyStatus(ctx context.Context, proxy *praxisv1
 		deploy.Status.ObservedGeneration >= deploy.Generation &&
 		deploy.Status.UpdatedReplicas == desired &&
 		deploy.Status.ReadyReplicas == desired &&
-		deploy.Status.UnavailableReplicas == 0
+		deploy.Status.UnavailableReplicas == 0 &&
+		hasDesiredTokenProjections(deploy, &proxy.Spec)
+	rolloutFailure := ""
+	if deploy.Status.ObservedGeneration >= deploy.Generation && slices.ContainsFunc(deploy.Status.Conditions, func(condition appsv1.DeploymentCondition) bool {
+		return condition.Type == appsv1.DeploymentProgressing && condition.Status == corev1.ConditionFalse && condition.Reason == "ProgressDeadlineExceeded"
+	}) {
+		rolloutFailure = ". Deployment progress deadline exceeded"
+	}
 
 	switch {
 	case rolloutComplete:
@@ -1448,7 +1652,7 @@ func (r *ProxyReconciler) updateReadyStatus(ctx context.Context, proxy *praxisv1
 			Type:               praxisv1alpha1.ConditionTypeReady,
 			Status:             metav1.ConditionFalse,
 			Reason:             "NoReadyReplicas",
-			Message:            fmt.Sprintf("0/%d replicas ready", desired),
+			Message:            fmt.Sprintf("0/%d replicas ready", desired) + rolloutFailure,
 			ObservedGeneration: proxy.Generation,
 		})
 	default:
@@ -1456,17 +1660,52 @@ func (r *ProxyReconciler) updateReadyStatus(ctx context.Context, proxy *praxisv1
 			Type:               praxisv1alpha1.ConditionTypeReady,
 			Status:             metav1.ConditionFalse,
 			Reason:             "RollingOut",
-			Message:            fmt.Sprintf("%d/%d updated, %d/%d ready", deploy.Status.UpdatedReplicas, desired, deploy.Status.ReadyReplicas, desired),
+			Message:            fmt.Sprintf("%d/%d updated, %d/%d ready", deploy.Status.UpdatedReplicas, desired, deploy.Status.ReadyReplicas, desired) + rolloutFailure,
 			ObservedGeneration: proxy.Generation,
 		})
 	}
 	return nil
 }
 
+// Withdrawal can remove a projection without changing the startup annotation.
+// A restored declaration is ready only once its volume and mount exist again.
+func hasDesiredTokenProjections(deploy *appsv1.Deployment, spec *praxisv1alpha1.ProxySpec) bool {
+	tokens, err := planServiceAccountTokens(spec.ServiceAccountTokens)
+	if err != nil {
+		return false
+	}
+	if len(tokens) == 0 {
+		return true
+	}
+	volumes := make(map[string]corev1.Volume, len(deploy.Spec.Template.Spec.Volumes))
+	for _, volume := range deploy.Spec.Template.Spec.Volumes {
+		volumes[volume.Name] = volume
+	}
+	mounts := make(map[string][]corev1.VolumeMount)
+	for _, container := range deploy.Spec.Template.Spec.Containers {
+		if container.Name == containerName {
+			for _, mount := range container.VolumeMounts {
+				mounts[mount.Name] = append(mounts[mount.Name], mount)
+			}
+			break
+		}
+	}
+	for _, token := range tokens {
+		volume, hasVolume := volumes[token.Volume.Name]
+		hasMount := slices.ContainsFunc(mounts[token.Mount.Name], func(mount corev1.VolumeMount) bool {
+			return apiequality.Semantic.DeepEqual(mount, token.Mount)
+		})
+		if !hasVolume || !hasMount || !apiequality.Semantic.DeepEqual(volume, token.Volume) {
+			return false
+		}
+	}
+	return true
+}
+
 func (r *ProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&praxisv1alpha1.Proxy{}, builder.WithPredicates(ignoreStatusOnlyProxyUpdates())).
-		Owns(&corev1.ConfigMap{}).
+		Owns(&corev1.ConfigMap{}, builder.OnlyMetadata).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
 		Watches(&praxisv1alpha1.Policy{}, &handler.Funcs{
@@ -1474,13 +1713,13 @@ func (r *ProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			UpdateFunc: r.enqueuePolicyUpdateProxies,
 			DeleteFunc: r.enqueuePolicyDeleteProxies,
 		}).
-		// Referenced TLS Secrets are user-owned, so no owner reference
-		// enqueues their proxies. The watch is metadata-only: a changed
-		// resource version is signal enough to re-resolve, and contents
-		// stay out of the cache. It is unfiltered because no selector
-		// describes the referenced set; IndexTLSSecretRef bounds the
-		// fan-out.
-		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.mapSecretToProxies)).
+		// User-owned sources have no owner reference to enqueue consumers.
+		// Metadata resource versions signal changes without caching contents;
+		// source and TLS indexes bound fan-out.
+		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.mapSecretToProxies),
+			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
+		WatchesMetadata(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.mapConfigMapToProxies),
+			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
 		// Same rationale for ServiceAccounts: the watch retains only metadata;
 		// IndexServiceAccountRef bounds
 		// the fan-out to proxies that reference the changed account.
@@ -1488,26 +1727,9 @@ func (r *ProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
-// mapSecretToProxies returns the proxies whose listeners reference the
-// Secret the event carries. A dropped or renamed certificateRef needs
-// no untracking: the index is recomputed on every proxy update.
+// mapSecretToProxies maps Secret metadata events to file and TLS consumers.
 func (r *ProxyReconciler) mapSecretToProxies(ctx context.Context, obj client.Object) []reconcile.Request {
-	secretKey := client.ObjectKeyFromObject(obj).String()
-	var proxies praxisv1alpha1.ProxyList
-	if err := r.List(ctx, &proxies, client.MatchingFields{IndexTLSSecretRef: secretKey}); err != nil {
-		log.FromContext(ctx).Error(err, "list proxies referencing tls secret", "secret", secretKey)
-		return nil
-	}
-	requests := make([]reconcile.Request, 0, len(proxies.Items))
-	for i := range proxies.Items {
-		requests = append(requests, reconcile.Request{
-			NamespacedName: types.NamespacedName{
-				Namespace: proxies.Items[i].Namespace,
-				Name:      proxies.Items[i].Name,
-			},
-		})
-	}
-	return requests
+	return r.mapFileSourceToProxies(ctx, obj, sourceKindSecret)
 }
 
 // mapServiceAccountToProxies returns the proxies whose spec explicitly
