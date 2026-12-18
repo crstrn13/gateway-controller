@@ -94,6 +94,13 @@ cluster, with the manager deployed as it ships.
 - **manager_test.go**: the deployed manager becomes available and stays healthy
 - **proxy_test.go**: a Proxy serves traffic, and configuration changes reach
   the runtime
+- **proxy_observability_test.go** checks metrics, filter timing, access logs,
+  hot reload and pod replacement when the log stream changes.
+
+The pinned Praxis image lacks the OTLP exporter, so the E2E suite does
+not check whether a collector receives spans.
+[praxis-proxy/praxis#1808](https://github.com/praxis-proxy/praxis/issues/1808)
+tracks enabling the exporter in standard builds.
 
 ### Writing an E2E scenario
 
