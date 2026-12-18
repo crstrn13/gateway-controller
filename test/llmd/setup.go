@@ -5,6 +5,7 @@ import (
 	"context"
 	"embed"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -23,7 +24,6 @@ import (
 	"github.com/praxis-proxy/e2e-framework/third_party/kustomize"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
@@ -35,7 +35,6 @@ var (
 
 const (
 	fixtureNamespace = "llmd-e2e"
-	stableProxyName  = "llmd-stable-proxy"
 	managerNamespace = "gateway-controller-system"
 	managerName      = "gateway-controller-controller-manager"
 	managerImage     = "gateway-controller:dev"
@@ -56,7 +55,7 @@ var prefixPicker string
 //go:embed fixtures/request_log.py
 var workerLogger string
 
-func renderFixture(name string, values map[string]string) ([]byte, error) {
+func renderFixture(name string, values any) ([]byte, error) {
 	var rendered bytes.Buffer
 	if err := manifests.ExecuteTemplate(&rendered, name, values); err != nil {
 		return nil, fmt.Errorf("render %s: %w", name, err)
@@ -65,6 +64,7 @@ func renderFixture(name string, values map[string]string) ([]byte, error) {
 }
 
 func installManager(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
+	log.Printf("Suite setup: installing gateway controller %s/%s (image %s)", managerNamespace, managerName, managerImage)
 	manifest, err := kustomize.Build("../../config/default")
 	if err != nil {
 		return ctx, err
@@ -94,36 +94,22 @@ func installManager(ctx context.Context, cfg *envconf.Config) (context.Context, 
 		wait.WithContext(ctx), wait.WithTimeout(managerTimeout), wait.WithInterval(time.Second), wait.WithImmediate())
 }
 
-func installRoutingFixture(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
+func installStableModel(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
 	r := cfg.Client().Resources(fixtureNamespace)
-	apply := decoder.ApplyHandler(r, func(options *metav1.PatchOptions) { options.FieldManager = "llmd-e2e" })
-	ready := conditions.New(r)
+	apply := decoder.ApplyHandler(r, func(opts *metav1.PatchOptions) { opts.FieldManager = "llmd-e2e" })
 	if err := installModel(ctx, r, apply); err != nil {
 		return ctx, err
 	}
-	if err := installPickerProxy(ctx, apply, stableProxyName, modelService, "LoadBalancer"); err != nil {
-		return ctx, err
-	}
 
-	for _, name := range []string{pickerDeployment, stableProxyName, workerDeployment} {
+	ready := conditions.New(r)
+	for _, name := range []string{pickerDeployment, workerDeployment} {
+		log.Printf("Suite setup: waiting for Deployment %s/%s to be available", fixtureNamespace, name)
 		if err := wait.For(ready.DeploymentAvailable(name, fixtureNamespace),
 			wait.WithContext(ctx), wait.WithTimeout(12*time.Minute), wait.WithInterval(time.Second), wait.WithImmediate()); err != nil {
 			return ctx, fmt.Errorf("wait for %s Deployment to be available: %w", name, err)
 		}
 	}
-
-	if err := waitForProxyReady(ctx, ready, stableProxyName); err != nil {
-		return ctx, err
-	}
-	return ctx, wait.For(ready.ResourceListMatchN(&discoveryv1.EndpointSliceList{}, 1, func(obj k8s.Object) bool {
-		for _, endpoint := range obj.(*discoveryv1.EndpointSlice).Endpoints {
-			if endpoint.Conditions.Ready != nil && *endpoint.Conditions.Ready && len(endpoint.Addresses) != 0 {
-				return true
-			}
-		}
-		return false
-	}, resources.WithLabelSelector(discoveryv1.LabelServiceName+"="+stableProxyName)),
-		wait.WithContext(ctx), wait.WithTimeout(time.Minute), wait.WithInterval(time.Second), wait.WithImmediate())
+	return ctx, nil
 }
 
 func waitForProxyReady(ctx context.Context, ready *conditions.Condition, name string) error {
@@ -147,26 +133,23 @@ func praxisImage() string {
 	return "praxis-ai:llmd-e2e"
 }
 
-func installPickerProxy(ctx context.Context, apply decoder.HandlerFunc, name, model, serviceType string) error {
-	proxyYAML, err := renderFixture("proxy.yaml.tmpl", map[string]string{
-		"Image": praxisImage(), "Name": name, "ServiceType": serviceType,
-		"PickerURL": fmt.Sprintf("http://%s-epp.%s.svc.cluster.local:9002", model, fixtureNamespace),
-	})
+func resolvePickerURL(ctx context.Context, r *resources.Resources, poolName string) (string, error) {
+	pool := &unstructured.Unstructured{}
+	pool.SetAPIVersion("inference.networking.k8s.io/v1")
+	pool.SetKind("InferencePool")
+	if err := r.Get(ctx, poolName, fixtureNamespace, pool); err != nil {
+		return "", err
+	}
+	ref, _, err := unstructured.NestedMap(pool.Object, "spec", "endpointPickerRef")
 	if err != nil {
-		return err
+		return "", err
 	}
-	if err := decoder.DecodeEach(ctx, bytes.NewReader(proxyYAML), apply); err != nil {
-		return fmt.Errorf("apply %s Proxy: %w", name, err)
+	service, _ := ref["name"].(string)
+	port, _, err := unstructured.NestedInt64(ref, "port", "number")
+	if err != nil || service == "" || port < 1 || port > 65535 {
+		return "", fmt.Errorf("invalid endpointPickerRef on pool %s: %v", poolName, ref)
 	}
-	return nil
-}
-
-func waitForGatewayLoadBalancer(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
-	url, err := waitForPraxisListener(ctx, cfg, stableProxyName, "inference")
-	if err != nil {
-		return ctx, err
-	}
-	return context.WithValue(ctx, gatewayURLKey{}, url), nil
+	return fmt.Sprintf("http://%s.%s.svc.cluster.local:%d", service, pool.GetNamespace(), port), nil
 }
 
 func waitForPraxisListener(ctx context.Context, cfg *envconf.Config, name, listener string) (string, error) {
@@ -211,8 +194,8 @@ func waitForPraxisListener(ctx context.Context, cfg *envconf.Config, name, liste
 		if err != nil {
 			return false, nil
 		}
-		// Any HTTP response shows that the connection reached Praxis. The
-		// routing test makes the actual inference and verifies its response.
+		// Any HTTP response shows that the connection reached Praxis.
+		// The overlay test makes the inference request and checks the response.
 		return true, response.Body.Close()
 	}, wait.WithContext(ctx), wait.WithTimeout(30*time.Second), wait.WithInterval(time.Second), wait.WithImmediate())
 	if err != nil {

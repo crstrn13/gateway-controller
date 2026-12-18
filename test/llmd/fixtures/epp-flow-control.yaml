@@ -1,7 +1,0 @@
-apiVersion: llm-d.ai/v1alpha1
-kind: EndpointPickerConfig
-featureGates:
-  - flowControl
-flowControl:
-  # A single normal inference request exceeds this test-only queue budget.
-  maxBytes: "1"
